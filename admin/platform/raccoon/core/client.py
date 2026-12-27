@@ -420,7 +420,7 @@ def unwrap(payload, *, status: int = 200, context: str = ""):
 
 def request_json(method: str, url: str, *, token: str, realm: str = "cn",
                  json_body=None, params=None, account_id: int | None = None,
-                 context: str = ""):
+                 context: str = "", profile: str = "web"):
     """发一个请求并返回拆掉信封后的 `data`。
 
     ## 状态码必须先判，再拆信封
@@ -448,7 +448,7 @@ def request_json(method: str, url: str, *, token: str, realm: str = "cn",
     所以：`message` 只放**不含上游原文**的短句，上游原文放 `detail`
     （只进日志，由 `_fail` 控制）。这与 loomy 的约定一致。
     """
-    headers = endpoints.auth_headers(token, realm)
+    headers = endpoints.auth_headers(token, realm, profile=profile)
     if json_body is not None:
         headers["Content-Type"] = "application/json"
     tag = "raccoon#%s" % (account_id if account_id is not None else "-")
@@ -623,7 +623,7 @@ def open_stream(url: str, *, token: str, realm: str = "cn", json_body=None,
     上游要先看首帧：如果第一行就是 `{"code": 401xx}` 的信封错误，
     必须在**开始转发之前**就抛出来，否则客户端会收到一个「200 + 空流」。
     """
-    headers = endpoints.auth_headers(token, realm)
+    headers = endpoints.auth_headers(token, realm, profile="desktop")
     headers["Content-Type"] = "application/json"
     headers["Accept"] = "text/event-stream"
     # 计时起点：**发起请求之前**（不是开始读行时）。httpx 的 send 返回时

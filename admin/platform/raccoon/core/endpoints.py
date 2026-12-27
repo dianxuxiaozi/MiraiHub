@@ -93,11 +93,79 @@ AUTH_REFRESH_PATH = "/api/web/auth/v1/refresh"
 DEFAULT_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36")
 
+# ---------------------------------------------------------------------------
+# 出站画像：按端点分「web」与「desktop」两套
+# ---------------------------------------------------------------------------
+#
+# ## 为什么要分两套（2026-12-27 逆官方客户端 1.3.7 实测）
+#
+# 小浣熊官方桌面客户端对上游是**两条链路、两种画像**：
+#
+#   1. **Web API**（目录 / 积分 / 权益 / 签到 / 续期）
+#      由 Electron 渲染进程的 `fetch` 发出 —— 就是**真实浏览器画像**：
+#      Chrome UA + `Accept-Language` + `sec-ch-ua` + `sec-fetch-*`
+#      + `Origin` / `Referer`。
+#
+#   2. **chat/completions**
+#      由随客户端分发的 **box-agent**（Python 进程）发出，走 **openai SDK**：
+#      UA 是 `OpenAI/Python <版本>`，带一整套 `X-Stainless-*`，再叠加客户端
+#      身份头 `X-Client-*` 与关联头 `X-Raccoon-*`。**没有** `Origin` /
+#      `Referer` / `sec-ch-ua`。
+#
+# 本平台此前**所有**上游请求都只用一套头（Chrome UA + `Origin` + `Referer`），
+# 于是 chat 请求成了「自称 Chrome、却一个浏览器头都没有、也没有任何客户端
+# 身份头」的混合体 —— 既不像桌面客户端，也不像浏览器。这种自相矛盾的流量
+# 会持续推高上游的风控评分。
+#
+# 现在按端点分流：`profile="web"` 给业务接口，`profile="desktop"` 给 chat。
+#
+# ## 所有画像参数都可 env 覆盖
+#
+# 客户端升级（版本号 / OS / channel 变化）时改 env 即可，不必改代码。
+
+#: 客户端身份头（对齐 `box_agent.client_info.ClientInfo.headers_for_url`）
+CLIENT_NAME = os.getenv("ADMIN_RACCOON_CLIENT_NAME", "raccoon-work")
+CLIENT_PLATFORM = os.getenv("ADMIN_RACCOON_CLIENT_PLATFORM", "desktop-windows")
+CLIENT_VERSION = os.getenv("ADMIN_RACCOON_CLIENT_VERSION", "1.3.7")
+CLIENT_OS_VERSION = os.getenv("ADMIN_RACCOON_CLIENT_OS_VERSION", "10.0.26200")
+CLIENT_CHANNEL = os.getenv("ADMIN_RACCOON_CLIENT_CHANNEL", "official")
+
+#: openai SDK 的默认头（对齐 `openai._base_client.platform_headers`）
+STAINLESS_VERSION = os.getenv("ADMIN_RACCOON_STAINLESS_VERSION", "2.8.0")
+STAINLESS_OS = os.getenv("ADMIN_RACCOON_STAINLESS_OS", "Windows")
+STAINLESS_ARCH = os.getenv("ADMIN_RACCOON_STAINLESS_ARCH", "x64")
+STAINLESS_RUNTIME = os.getenv("ADMIN_RACCOON_STAINLESS_RUNTIME", "CPython")
+STAINLESS_RUNTIME_VERSION = os.getenv(
+    "ADMIN_RACCOON_STAINLESS_RUNTIME_VERSION", "3.12.12")
+#: `x-stainless-read-timeout` —— 本次请求的读超时（秒）。
+#: 默认取本平台 `client.TIMEOUT.read`（600s），如实声明而不谎报。
+STAINLESS_READ_TIMEOUT = os.getenv("ADMIN_RACCOON_STAINLESS_READ_TIMEOUT", "600")
+
+#: SDK 的 UA 形如 `OpenAI/Python <包版本>`（`BaseClient.user_agent`）
+SDK_UA = "OpenAI/Python %s" % STAINLESS_VERSION
+
+#: 浏览器画像的补充头（仅 Web API 使用；chat 链路**不带**）
+ACCEPT_LANGUAGE = os.getenv("ADMIN_RACCOON_ACCEPT_LANGUAGE",
+                            "zh-CN,zh;q=0.9,en;q=0.8")
+SEC_CH_UA = os.getenv(
+    "ADMIN_RACCOON_SEC_CH_UA",
+    '"Chromium";v="141", "Google Chrome";v="141", "Not?A_Brand";v="24"')
+SEC_CH_UA_PLATFORM = os.getenv("ADMIN_RACCOON_SEC_CH_UA_PLATFORM", '"Windows"')
+
 
 def user_agent() -> str:
-    """当前应使用的 UA（`ADMIN_RACCOON_UA` 可覆盖）。"""
+    """Web API 的 UA（`ADMIN_RACCOON_UA` 可覆盖）。"""
     value = (os.getenv("ADMIN_RACCOON_UA") or "").strip()
     return value or DEFAULT_UA
+
+
+def sdk_user_agent() -> str:
+    """chat 链路的 UA（官方客户端走 openai SDK，不是浏览器）。
+
+    `ADMIN_RACCOON_SDK_UA` 可覆盖 —— 客户端升级 SDK 后不必改代码。
+    """
+    value = (os.getenv("ADMIN_RACCOON_SDK_UA") or "").strip()
+    return value or SDK_UA
 
 
 def origin_of(realm: str) -> str:
@@ -124,8 +192,113 @@ def llm_base_of(realm: str) -> str:
     return str(conf["llm_base"]).rstrip("/")
 
 
-def auth_headers(token: str, realm: str = "cn") -> dict:
-    """LLM / 业务接口的鉴权头。
+def _jwt_subject(token: str) -> str:
+    """从 JWT 里取 `sub`（账号 id）；解不出就退回 token 摘要。
+
+    只解码不验签 —— 这里只要一个**稳定、每账号唯一**的种子来派生设备/会话
+    标识，不参与任何鉴权判断。
+    """
+    import base64
+    import hashlib
+    import json as _json
+
+    try:
+        payload = str(token or "").split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        data = _json.loads(base64.urlsafe_b64decode(payload.encode("utf-8")))
+        subject = str(data.get("sub") or "").strip()
+        if subject:
+            return subject
+    except Exception:  # noqa: BLE001
+        pass
+    return "sha1:" + hashlib.sha1(str(token or "").encode("utf-8")).hexdigest()
+
+
+def _stable_id(seed: str, namespace: str) -> str:
+    """由种子派生一个**稳定**的 UUID 形态标识。
+
+    ## 为什么必须稳定
+
+    * 随机 ⇒ 每个请求都是一台"新设备"，风控眼里像脚本在批量开新会话；
+    * 稳定 ⇒ 同一账号在云端始终呈现为**同一台设备**，跨进程重启也不变。
+    """
+    import uuid as _uuid
+
+    return str(_uuid.uuid5(_uuid.NAMESPACE_URL,
+                           "raccoon:%s:%s" % (namespace, seed)))
+
+
+def _new_id() -> str:
+    """新的 UUID（用于每请求都会变的 turn id / request id）。"""
+    import uuid as _uuid
+
+    return str(_uuid.uuid4())
+
+
+def client_headers(token: str, realm: str = "cn") -> dict:
+    """官方桌面客户端 chat 请求的身份头（2026-12-27 逆 1.3.7 实测）。
+
+    来源：
+      * `X-Client-*`   → `box_agent.client_info.ClientInfo.headers_for_url`
+      * `X-Raccoon-*`  → `box_agent.llm.base.LLMClientBase._agent_headers`
+      * `X-Stainless-*`→ openai SDK 的 `platform_headers`
+
+    `X-Client-Device-Id` / `X-Raccoon-Session-Id` **默认按账号稳定派生**
+    （每账号唯一、跨重启不变）；如需让云端呈现为某台真机，用 env 显式指定：
+
+        ADMIN_RACCOON_CLIENT_DEVICE_ID=...
+        ADMIN_RACCOON_SESSION_ID=...
+    """
+    seed = _jwt_subject(token)
+    device_id = (os.getenv("ADMIN_RACCOON_CLIENT_DEVICE_ID") or "").strip()
+    if not device_id:
+        device_id = _stable_id(seed, "device")
+    session_id = (os.getenv("ADMIN_RACCOON_SESSION_ID") or "").strip()
+    if not session_id:
+        session_id = _stable_id(seed, "session")
+
+    headers = {
+        "X-Client-Name": CLIENT_NAME,
+        "X-Client-Platform": CLIENT_PLATFORM,
+        "X-Client-Version": CLIENT_VERSION,
+        "X-Client-OS-Version": CLIENT_OS_VERSION,
+        "X-Client-Channel": CLIENT_CHANNEL,
+        "X-Client-Device-Id": device_id,
+        # 会话 id 在一次会话内不变；turn id 每一轮都换。
+        "X-Raccoon-Session-Id": session_id,
+        "X-Raccoon-Turn-Id": _new_id(),
+        # openai SDK 的平台指纹
+        "X-Stainless-Lang": "python",
+        "X-Stainless-Package-Version": STAINLESS_VERSION,
+        "X-Stainless-OS": STAINLESS_OS,
+        "X-Stainless-Arch": STAINLESS_ARCH,
+        "X-Stainless-Runtime": STAINLESS_RUNTIME,
+        "X-Stainless-Runtime-Version": STAINLESS_RUNTIME_VERSION,
+        "X-Stainless-Retry-Count": "0",
+        "X-Stainless-Read-Timeout": STAINLESS_READ_TIMEOUT,
+        "X-Stainless-Request-Id": _new_id(),
+    }
+    title = (os.getenv("ADMIN_RACCOON_CLIENT_TITLE") or "").strip()
+    if title:
+        headers["X-Raccoon-Title"] = title
+    call_kind = (os.getenv("ADMIN_RACCOON_CALL_KIND") or "").strip()
+    if call_kind:
+        headers["X-Raccoon-Call-Kind"] = call_kind
+    return headers
+
+
+def auth_headers(token: str, realm: str = "cn", *,
+                 profile: str = "web") -> dict:
+    """出站请求头。
+
+    ## profile
+
+    * `"web"`（默认）—— Web API（目录 / 积分 / 权益 / 签到 / 续期）。
+      浏览器画像，与官方客户端渲染进程发出的请求同构。
+
+    * `"desktop"` —— `chat/completions`。官方桌面客户端画像：openai SDK 的
+      UA + `X-Stainless-*` + `X-Client-*` + `X-Raccoon-*`。
+      **刻意不带** `Origin` / `Referer` / `sec-ch-ua` —— 真实客户端就不带。
 
     ## Origin / Referer 跟随实际 origin
 
@@ -136,10 +309,23 @@ def auth_headers(token: str, realm: str = "cn") -> dict:
     现在跟随 `origin_of(realm)`，覆盖时才是一致的一套。
     """
     origin = origin_of(realm)
-    return {
+    headers = {
         "Authorization": "Bearer " + str(token or ""),
         "Accept": "application/json",
-        "User-Agent": user_agent(),
-        "Origin": origin,
-        "Referer": origin + "/",
     }
+    if profile == "desktop":
+        headers["User-Agent"] = sdk_user_agent()
+        headers.update(client_headers(token, realm))
+        return headers
+
+    headers["User-Agent"] = user_agent()
+    headers["Accept-Language"] = ACCEPT_LANGUAGE
+    headers["Sec-Ch-Ua"] = SEC_CH_UA
+    headers["Sec-Ch-Ua-Mobile"] = "?0"
+    headers["Sec-Ch-Ua-Platform"] = SEC_CH_UA_PLATFORM
+    headers["Sec-Fetch-Dest"] = "empty"
+    headers["Sec-Fetch-Mode"] = "cors"
+    headers["Sec-Fetch-Site"] = "same-origin"
+    headers["Origin"] = origin
+    headers["Referer"] = origin + "/"
+    return headers

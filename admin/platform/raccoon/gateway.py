@@ -34,6 +34,7 @@ from admin.platform import shared
 from admin import http_shared
 from admin.platform import protocol_bridge as bridge
 from admin.platform.raccoon.core import client
+from admin.platform.raccoon.core import throttle
 from admin.platform.raccoon.services import accounts as raccoon_accounts
 
 logger = logging.getLogger("admin.platform.raccoon.gateway")
@@ -216,6 +217,29 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
             extra["upstream_code"] = exc.code
         return shared.upstream_error_response(
             exc, platform=PUBLIC, hint=hint, extra=extra)
+
+    # ------------------------------------------------------------------
+    # 本地节流命中（请求**未**发往上游）
+    # ------------------------------------------------------------------
+    #
+    # 上游 200109 的触发条件是「单账号累计几十次对话」（实测 85 分钟 38 次），
+    # 不是速率。本平台在**请求上游之前**按账号做了频率闸（core/throttle.py），
+    # 命中时既不打上游、也不让它变成裸 429 —— 附带 Retry-After，让调用方
+    # 按节奏退避，而不是反复重试把账号继续往阈值上推。
+    if getattr(exc, "kind", "") == "rate" and getattr(exc, "retry_after", None):
+        retry_after = int(getattr(exc, "retry_after", 0) or 0)
+        response = shared.upstream_error_response(
+            exc, platform=PUBLIC,
+            hint=("小浣熊单账号的调用频次已达本地上限（用于避开上游 200109 风控），"
+                  "本次请求未发往上游。请按 Retry-After 退避重试，"
+                  "或在控制台为小浣熊导入更多账号以提高并发配额。"),
+            extra={"retryable": True, "retry_after": retry_after,
+                   "local_throttle": True})
+        try:
+            response.headers["Retry-After"] = str(retry_after)
+        except Exception:  # noqa: BLE001
+            pass
+        return response
 
     # ------------------------------------------------------------------
     # 账号被风控临时限制（上游 200109）
@@ -912,12 +936,28 @@ def _attempt(db, request, key, body: dict, realm: str):
             continue
         started = time.perf_counter()
         try:
+            # 本地节流：**在请求上游之前**拦。上游 200109 的阈值是
+            # 「单账号累计几十次对话」，速率不是问题；没有这道闸，号池只有一个
+            # 账号时十几分钟就会把号再打到封禁线上。
+            try:
+                throttle.acquire(int(account.id or 0))
+            except throttle.Throttled as exc:
+                shared.release(account)
+                exclude.add(account.id)
+                tried += 1
+                quota_only = False
+                last_error = client.UpstreamError(str(exc), kind="rate",
+                                                  status=429)
+                last_error.retry_after = exc.retry_after
+                continue
             data = raccoon_accounts.ensure_token(db, account)
+            throttle.mark_started(int(account.id or 0))
             result = client.request_json(
                 "POST",
                 raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                 token=raccoon_accounts.token_of(data), realm=realm,
-                json_body=body, account_id=int(account.id or 0))
+                json_body=body, account_id=int(account.id or 0),
+                profile="desktop")
             return result, account, started
         except client.UpstreamError as exc:
             shared.release(account)
@@ -1138,7 +1178,19 @@ async def _forward_stream(body: dict, request):
                 continue
             leased = True
             try:
+                # 同非流式路径：节流在**请求上游之前**生效。
+                try:
+                    throttle.acquire(int(account.id or 0))
+                except throttle.Throttled as exc:
+                    shared.release(account)
+                    leased = False
+                    last_error = client.UpstreamError(str(exc), kind="rate",
+                                                      status=429)
+                    last_error.retry_after = exc.retry_after
+                    exclude.add(account.id)
+                    continue
                 data = await asyncio.to_thread(raccoon_accounts.ensure_token, db, account)
+                throttle.mark_started(int(account.id or 0))
                 upstream = await http_shared.run_blocking(client.open_stream,
                     raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                     token=raccoon_accounts.token_of(data), realm=realm,
