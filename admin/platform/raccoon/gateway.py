@@ -1179,8 +1179,15 @@ async def _forward_stream(body: dict, request):
             leased = True
             try:
                 # 同非流式路径：节流在**请求上游之前**生效。
+                #
+                # ⚠️ 必须 `to_thread`：`throttle.acquire()` 在等最小间隔时是
+                # `time.sleep()`，而这里是**事件循环线程**。直接调用会把整个
+                # loop 按住（默认 2s，最坏 `max_wait_seconds()`），期间本进程
+                # 承载的所有平台、所有用户请求与健康检查全部停摆 ——
+                # 这个网关是单进程（`admin.managed_worker`）。
                 try:
-                    throttle.acquire(int(account.id or 0))
+                    await asyncio.to_thread(throttle.acquire,
+                                            int(account.id or 0))
                 except throttle.Throttled as exc:
                     shared.release(account)
                     leased = False
