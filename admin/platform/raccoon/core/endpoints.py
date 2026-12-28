@@ -354,8 +354,22 @@ def _header_value(text):
 
     `X-RACCOON-Title` 的值是会话标题（用户消息摘要），**中文是常态**，
     不做这一步就必然报错。
+
+    ## 为什么必须清掉 CR/LF（2026-12-28）
+
+    RFC 7230 §3.2：field-value 不得含 CR / LF。httpx 在**发包前**校验头值，
+    命中就抛 `LocalProtocolError: Illegal header value` —— 请求根本不会出网。
+
+    之前的实现只做 `.strip()`（去首尾空白），**内部换行原样穿透**。
+    标题一旦来自用户正文（多行正文、`<system-reminder>` 块），整条链路直接 502。
+
+    ⇒ 在**出站边界**统一去掉 C0 控制字符（含 CR/LF）与 DEL。
+    这是所有头值的最后一道闸，不只是 Title。
     """
-    cleaned = str(text or "").strip()
+    cleaned = "".join(
+        ch for ch in str(text or "")
+        if ord(ch) >= 0x20 and ord(ch) != 0x7F
+    ).strip()
     if not cleaned:
         return cleaned
     if cleaned.isascii():

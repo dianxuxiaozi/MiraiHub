@@ -675,11 +675,25 @@ class AgentCorrelationHeaderTests(unittest.TestCase):
         self.assertEqual(headers["X-RACCOON-Title"], "hello world")
         self.assertIsInstance(headers["X-RACCOON-Title"], str)
 
-    def test_chat_title_takes_first_user_message(self):
+    def test_chat_title_is_constant_not_user_content(self):
+        """标题**不再**取用户正文（2026-12-28 的 502 根因）。
+
+        之前取「首条 user 消息前 64 字符」，ZCode 的首条消息带换行
+        （`<system-reminder>\n# Environment\n...`）⇒ 换行进到 HTTP 头 ⇒
+        httpx `LocalProtocolError: Illegal header value` ⇒ 请求不出网 ⇒ 502。
+        """
         body = {"messages": [{"role": "system", "content": "sys"},
-                             {"role": "user", "content": "第一句"},
-                             {"role": "user", "content": "第二句"}]}
-        self.assertEqual(gateway._chat_title(body), "第一句")
+                              {"role": "user", "content": "第一句"},
+                              {"role": "user", "content": "第二句"}]}
+        self.assertEqual(gateway._chat_title(body), "Box-Agent")
+
+    def test_chat_title_never_carries_newline(self):
+        """任何正文（含多行 / <system-reminder> 块）都不得影响标题。"""
+        body = {"messages": [{"role": "user",
+                              "content": "<system-reminder>\n# Environment\n你好\n</system-reminder>"}]}
+        title = gateway._chat_title(body)
+        self.assertNotIn("\n", title)
+        self.assertNotIn("\r", title)
 
     def test_chat_title_default(self):
         """缺省标题 = **`Box-Agent`**（客户端的兜底常量）。
@@ -914,3 +928,55 @@ class WhitelistParityTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TitleHeaderCrlfTests(unittest.TestCase):
+    """出站头值绝不能带 CR/LF（2026-12-28 网关 502 的根因）。
+
+    ## 事故还原
+
+    ZCode 走 `/v1/responses`，首条 user 消息是
+    `<system-reminder>\n# Environment\nYou have been invoked in ...`。
+    平台把「首条 user 消息前 64 字符」当会话标题塞进 `X-RACCOON-Title`，
+    换行直接进到 HTTP 头 —— httpx 发包前校验失败：
+
+        LocalProtocolError: Illegal header value b'<system-reminder>\n# Environment\n...'
+
+    请求根本没出网 ⇒ 网关 502 ⇒ 小浣熊「完全无法使用」。
+    """
+
+    def test_header_value_strips_crlf(self):
+        out = endpoints._header_value("abc\r\ndef\nghi")
+        raw = out if isinstance(out, bytes) else out.encode("utf-8")
+        self.assertNotIn(b"\n", raw)
+        self.assertNotIn(b"\r", raw)
+
+    def test_header_value_keeps_chinese(self):
+        out = endpoints._header_value("你好\r\n世界")
+        text = out.decode("utf-8") if isinstance(out, bytes) else out
+        self.assertIn("你好", text)
+        self.assertIn("世界", text)
+        self.assertNotIn("\n", text)
+
+    def test_no_header_value_contains_crlf(self):
+        """整组出站头逐个校验 —— 任何一头带换行都会让发包失败。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         title="a\nb\r\nc")
+        for name, value in headers.items():
+            raw = value if isinstance(value, bytes) else str(value).encode("utf-8")
+            self.assertNotIn(b"\n", raw, name)
+            self.assertNotIn(b"\r", raw, name)
+
+    def test_httpx_accepts_the_header(self):
+        """真 httpx 能把这份头构造出来（发包前的校验不炸）。"""
+        import httpx
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         title="x\ny")
+        req = httpx.Request(
+            "POST",
+            "https://xiaohuanxiong.com/api/web/llm/v2/chat/completions",
+            headers=headers, json={"model": "m", "messages": []})
+        for name, value in req.headers.multi_items():
+            raw = value if isinstance(value, bytes) else value.encode("utf-8")
+            self.assertNotIn(b"\n", raw, name)
+            self.assertNotIn(b"\r", raw, name)

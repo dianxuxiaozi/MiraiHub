@@ -188,37 +188,33 @@ def _client_ip(request) -> str:
 
 
 def _chat_title(body: dict) -> str:
-    """本次对话的标题 —— 用第一条 user 消息的前 64 个字符。
+    """本次对话的标题 —— 固定为客户端的兜底常量 `Box-Agent`。
 
-    官方客户端每次 chat 请求都带 `X-RACCOON-Title`，值就是会话标题
-    （首条用户消息的截断）。平台之前完全不发这个头，现在按同样口径生成。
+    ## 为什么不再从「首条 user 消息」推导（2026-12-28）
 
-    ⚠️ 缺省值必须是 **`Box-Agent`**（2026-12-28）：客户端的兜底常量就是它
-    —— `SessionBoundLLM.set_request_context` 在 `title.strip()` 为空时
-    写 `_title = 'Box-Agent'`（box-agent/llm/llm_wrapper.py）。
-    之前的 `"New Chat"` 是平台自己编的，客户端**从来没有**发过这个值。
+    之前这里取首条 user 消息的前 64 个字符。两个问题，一个是致命的：
+
+    1. **致命**：ZCode 走 `/v1/responses`，首条 user 消息是
+       `<system-reminder>\n# Environment\nYou have been invoked in ...` ——
+       换行原样进到 `X-RACCOON-Title`，httpx 发包前校验失败：
+
+           LocalProtocolError: Illegal header value b'<system-reminder>\n# Environment\n...'
+
+       请求根本没出网 ⇒ 网关 502 ⇒ 小浣熊经 ZCode **完全无法使用**
+       （2026-12-28 19:51 起，19:51:57 / 19:52:03 / 19:52:13 三次）。
+    2. 官方客户端发的是**会话标题**（单行短句），不是用户正文原样；
+       把提示词 / 环境片段带给上游既不忠实，也外泄上下文。
+
+    ## 为什么缺省值是 `Box-Agent`
+
+    客户端的兜底常量就是它 —— `SessionBoundLLM.set_request_context` 在
+    `title.strip()` 为空时写 `_title = 'Box-Agent'`
+    （box-agent/llm/llm_wrapper.py）。之前的 `"New Chat"` 是平台自己编的，
+    客户端**从来没有**发过这个值。
+
+    ⇒ 直接用这个常量；要换值走 `ADMIN_RACCOON_CLIENT_TITLE`。
     """
-    try:
-        for item in (body or {}).get("messages") or []:
-            if not isinstance(item, dict):
-                continue
-            if str(item.get("role") or "") != "user":
-                continue
-            content = item.get("content")
-            if isinstance(content, list):
-                chunks = []
-                for part in content:
-                    if isinstance(part, dict):
-                        chunks.append(str(part.get("text") or ""))
-                    else:
-                        chunks.append(str(part))
-                content = "".join(chunks)
-            text = str(content or "").strip()
-            if text:
-                return text[:64]
-    except Exception:  # noqa: BLE001 - 标题只是关联头，取不到就退回默认
-        pass
-    return "Box-Agent"
+    return raccoon_accounts.endpoints.DEFAULT_CHAT_TITLE
 
 
 def _fail(exc: client.UpstreamError) -> JSONResponse:
