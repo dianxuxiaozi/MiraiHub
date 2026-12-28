@@ -44,6 +44,22 @@ PLATFORM = "raccoon"
 BRAND = "商汤小浣熊"
 IAM_BASE = "https://xiaohuanxiong.com/api/iam/v1"
 SITE_ORIGIN = "https://xiaohuanxiong.com"
+def _browser_ua() -> str:
+    """扫码授权用的浏览器 UA。
+
+    ⚠️ 原来是 `Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126` ——
+    版本号是**编的**（客户端是 Electron 45.8.2 → Chromium 154），而且缺
+    `AppleWebKit/…Safari/537.36`，形态也不对（真正的 Chromium UA 带
+    `AppleWebKit/537.36 (KHTML, like Gecko)`）。
+
+    这里是浏览器形态（带 `Origin`/`Referer`），所以用完整的浏览器 UA。
+    """
+    return os.getenv(
+        "ADMIN_RACCOON_WEB_BROWSER_UA",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36")
+
+
 TIMEOUT_S = 15.0
 
 #: 会话上限（防内存膨胀）；过期的由下一次 begin/poll 顺带清理
@@ -70,7 +86,10 @@ def _iam_request(method: str, path: str, body: dict | None = None) -> dict:
     req.add_header("Accept", "application/json")
     req.add_header("Origin", SITE_ORIGIN)
     req.add_header("Referer", SITE_ORIGIN + "/login")
-    req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126")
+    # ⚠️ 原来是 `... Chrome/126` —— 版本号是**编的**（客户端是 Electron 45.8.2
+    # → Chromium 154），而且缺 `AppleWebKit/…Safari/537.36`，形态也不对。
+    # 这里是浏览器形态（带 Origin/Referer），所以用完整的浏览器 UA。
+    req.add_header("User-Agent", _browser_ua())
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
             payload = json_loads(resp.read().decode("utf-8", "replace"))
@@ -154,7 +173,10 @@ def _web_auth_request(path: str, token: str, body: dict | None = None) -> dict:
     req.add_header("Authorization", "Bearer " + str(token or ""))
     req.add_header("Origin", SITE_ORIGIN)
     req.add_header("Referer", SITE_ORIGIN + "/login")
-    req.add_header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/126")
+    # ⚠️ 原来是 `... Chrome/126` —— 版本号是**编的**（客户端是 Electron 45.8.2
+    # → Chromium 154），而且缺 `AppleWebKit/…Safari/537.36`，形态也不对。
+    # 这里是浏览器形态（带 Origin/Referer），所以用完整的浏览器 UA。
+    req.add_header("User-Agent", _browser_ua())
     try:
         with urllib.request.urlopen(req, timeout=TIMEOUT_S) as resp:
             payload = json_loads(resp.read().decode("utf-8", "replace"))

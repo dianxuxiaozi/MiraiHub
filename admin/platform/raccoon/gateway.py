@@ -187,6 +187,40 @@ def _client_ip(request) -> str:
         return ""
 
 
+def _chat_title(body: dict) -> str:
+    """本次对话的标题 —— 用第一条 user 消息的前 64 个字符。
+
+    官方客户端每次 chat 请求都带 `X-RACCOON-Title`，值就是会话标题
+    （首条用户消息的截断）。平台之前完全不发这个头，现在按同样口径生成。
+
+    ⚠️ 缺省值必须是 **`Box-Agent`**（2026-12-28）：客户端的兜底常量就是它
+    —— `SessionBoundLLM.set_request_context` 在 `title.strip()` 为空时
+    写 `_title = 'Box-Agent'`（box-agent/llm/llm_wrapper.py）。
+    之前的 `"New Chat"` 是平台自己编的，客户端**从来没有**发过这个值。
+    """
+    try:
+        for item in (body or {}).get("messages") or []:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("role") or "") != "user":
+                continue
+            content = item.get("content")
+            if isinstance(content, list):
+                chunks = []
+                for part in content:
+                    if isinstance(part, dict):
+                        chunks.append(str(part.get("text") or ""))
+                    else:
+                        chunks.append(str(part))
+                content = "".join(chunks)
+            text = str(content or "").strip()
+            if text:
+                return text[:64]
+    except Exception:  # noqa: BLE001 - 标题只是关联头，取不到就退回默认
+        pass
+    return "Box-Agent"
+
+
 def _fail(exc: client.UpstreamError) -> JSONResponse:
     """把上游错误转成响应。
 
@@ -957,7 +991,8 @@ def _attempt(db, request, key, body: dict, realm: str):
                 raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                 token=raccoon_accounts.token_of(data), realm=realm,
                 json_body=body, account_id=int(account.id or 0),
-                profile="desktop")
+                profile="desktop", title=_chat_title(body),
+                retry_count=tried)
             return result, account, started
         except client.UpstreamError as exc:
             shared.release(account)
@@ -1166,6 +1201,13 @@ async def _forward_stream(body: dict, request):
         exclude: set[int] = set()
         last_error = None
         started = time.perf_counter()
+        #: 换号重试计数 —— 同时作为出站头 `X-Stainless-Retry-Count`
+        #: （SDK 语义：每重试一次 +1）。
+        #:
+        #: ⚠️ 同步路径 `_attempt()` 里本来就有 `tried`，**流式路径原来没有** ——
+        #: 2026-12-28 加 `retry_count=tried` 时漏了这里，一进来就 NameError，
+        #: 流式请求全挂 502。这里补齐，语义与同步路径一致。
+        tried = 0
 
         for _ in range(MAX_ATTEMPTS):
             account = await asyncio.to_thread(shared.select_account,
@@ -1195,6 +1237,7 @@ async def _forward_stream(body: dict, request):
                                                       status=429)
                     last_error.retry_after = exc.retry_after
                     exclude.add(account.id)
+                    tried += 1
                     continue
                 data = await asyncio.to_thread(raccoon_accounts.ensure_token, db, account)
                 throttle.mark_started(int(account.id or 0))
@@ -1202,6 +1245,7 @@ async def _forward_stream(body: dict, request):
                     raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                     token=raccoon_accounts.token_of(data), realm=realm,
                     json_body=body, account_id=int(account.id or 0), stats=stats,
+                    title=_chat_title(body), retry_count=tried,
                                on_orphan=http_shared.close_quietly)
                 break
             except client.UpstreamError as exc:
@@ -1213,6 +1257,7 @@ async def _forward_stream(body: dict, request):
                     cool_seconds=_cool_seconds(exc))
                 last_error = exc
                 exclude.add(account.id)
+                tried += 1
             except Exception as exc:  # noqa: BLE001
                 shared.release(account)
                 leased = False
@@ -1226,6 +1271,7 @@ async def _forward_stream(body: dict, request):
                 last_error = client.UpstreamError(
                     "小浣熊调用异常（%s）" % type(exc).__name__, kind="upstream")
                 exclude.add(account.id)
+                tried += 1
     except _BadRequest as exc:
         # 客户端错误：释放已持有资源（此处通常没有），关 db，回 400。
         if leased and account is not None:

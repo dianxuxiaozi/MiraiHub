@@ -36,6 +36,101 @@ logger = logging.getLogger("admin.platform.raccoon.client")
 # （见 admin/platform/loomy/core/client.py 同款注释）
 TIMEOUT = httpx.Timeout(connect=15.0, read=600.0, write=60.0, pool=15.0)
 
+#: 出站到上游时**允许**存在的头（白名单，比较时用小写）。
+#:
+#: ## 为什么要有这道闸
+#:
+#: MiraiHub 是多客户端网关：ZCode / Claude Code / Cursor / 各类 agent 会用
+#: **自己的** User-Agent（`claude-cli/…`、`python-httpx/0.29.0`、`cursor/…`）
+#: 来请求 `/v1/chat/completions`，而请求最终要打到小浣熊（商汤）上游。
+#:
+#: 上游看到什么，决定它会不会把这条流量判成「异常调用行为」。官方客户端
+#: 只会发自己那一套头，所以**下游的头只要漏出去一个，就是露馅**。
+#:
+#: 2026-12-28 的静态审计确认：当下 `admin/platform/raccoon/` 的上游头**只有**
+#: `endpoints.auth_headers()` 一个来源，全库的 `request.headers.get("user-agent")`
+#: 只进审计/日志。也就是**此刻没有透传**。
+#:
+#: 但那是「恰好没透传」，不是「保证不透传」。这里把「下游的头一律不得出站」
+#: 变成**结构性保证**：不在白名单里的头，出站前一律丢弃。
+#:
+#: ## ⚠️ 白名单必须与「画像实际产出的头」一致（2026-12-28 修正）
+#:
+#: 之前白名单**漏了** `accept-language` / `sec-fetch-mode` / 浏览器头 /
+#: `x-org-code` —— 于是 `endpoints.auth_headers()` 明明产出了它们，
+#: 出站净化却把它们**丢掉了**：
+#:
+#:   * web 画像（undici）实际只发出 `accept` + `user-agent`，
+#:     少了 `accept-language: *` 与 `sec-fetch-mode: cors` ——
+#:     画像残缺，与真实客户端不一致；
+#:   * `ADMIN_RACCOON_WEB_PROFILE=browser` 切回浏览器画像时，
+#:     **所有**浏览器头会被全部丢掉，只剩一个 UA —— 切了等于没切；
+#:   * `X-Org-Code` 永远发不出去。
+#:
+#: 白名单与产出不同源 ⇒ 净化把画像改坏了。补齐如下。
+_ALLOWED_UPSTREAM_HEADERS = frozenset({
+    # 协议必需
+    "authorization", "accept", "content-type", "user-agent",
+    # httpx 自动补的（这里列出来只是允许它们存在）
+    "accept-encoding", "connection", "host", "content-length",
+    # ── Web API 画像（undici / browser）用到的头 ──
+    # undici（Node fetch）实测原始头：accept / accept-language /
+    # sec-fetch-mode / user-agent
+    "accept-language", "sec-fetch-mode",
+    # 浏览器（网页版）回退形态用到的头
+    "sec-ch-ua", "sec-ch-ua-mobile", "sec-ch-ua-platform",
+    "sec-fetch-dest", "sec-fetch-site",
+    "origin", "referer",
+    # 企业身份头（`box_agent.llm.base._auth_headers` 的 `X-Org-Code`）
+    "x-org-code",
+    # box_agent.client_info.ClientInfo
+    "x-client-name", "x-client-platform", "x-client-version",
+    "x-client-os-version", "x-client-channel", "x-client-device-id",
+    # box_agent.llm.base.LLMClientBase._agent_headers
+    "x-raccoon-session-id", "x-raccoon-turn-id", "x-raccoon-title",
+    "x-raccoon-call-kind",
+    # openai SDK 2.8.0
+    "x-stainless-lang", "x-stainless-package-version", "x-stainless-os",
+    "x-stainless-arch", "x-stainless-runtime", "x-stainless-runtime-version",
+    "x-stainless-retry-count", "x-stainless-read-timeout",
+    "x-stainless-async",
+})
+
+
+def sanitize_upstream_headers(headers: dict, *, profile: str = "desktop") -> dict:
+    """出站头白名单净化 + UA 强制改写。
+
+    * 不在白名单里的头（下游客户端带来的、或将来误加的）**一律丢弃**；
+    * `User-Agent` 必须等于本画像的 UA —— 不是就强制改写并记一条告警。
+
+    这样「把其它客户端发送的请求头改写成小浣熊客户端的请求头」就不再依赖
+    每个调用点自觉，而是出站边界的**结构性保证**。
+    """
+    kept = {}
+    dropped = []
+    for key, value in (headers or {}).items():
+        name = str(key)
+        if name.strip().lower() in _ALLOWED_UPSTREAM_HEADERS:
+            kept[name] = value
+        else:
+            dropped.append(name)
+    if dropped:
+        logger.info("小浣熊出站净化：丢弃非白名单头 %s", ",".join(sorted(dropped)))
+
+    want_ua = endpoints.profile_user_agent(profile)
+    current = None
+    for name in kept:
+        if name.strip().lower() == "user-agent":
+            current = name
+            break
+    if current is None or kept[current] != want_ua:
+        if current is not None:
+            del kept[current]
+        kept["User-Agent"] = want_ua
+        if current is not None:
+            logger.warning("小浣熊出站 UA 被改写：%r -> %r", current, want_ua)
+    return kept
+
 #: 业务码 → 错误类别
 _AUTH_CODES = {401, 403, 40101, 40102, 40103, 100002}
 _QUOTA_CODES = {402, 40201, 40202, 40203}
@@ -420,7 +515,8 @@ def unwrap(payload, *, status: int = 200, context: str = ""):
 
 def request_json(method: str, url: str, *, token: str, realm: str = "cn",
                  json_body=None, params=None, account_id: int | None = None,
-                 context: str = "", profile: str = "web"):
+                 context: str = "", profile: str = "web", title: str = "",
+                 call_kind: str = "", retry_count: int = 0):
     """发一个请求并返回拆掉信封后的 `data`。
 
     ## 状态码必须先判，再拆信封
@@ -448,15 +544,21 @@ def request_json(method: str, url: str, *, token: str, realm: str = "cn",
     所以：`message` 只放**不含上游原文**的短句，上游原文放 `detail`
     （只进日志，由 `_fail` 控制）。这与 loomy 的约定一致。
     """
-    headers = endpoints.auth_headers(token, realm, profile=profile)
+    headers = endpoints.auth_headers(token, realm, profile=profile,
+                                    title=title, call_kind=call_kind,
+                                    retry_count=retry_count)
     if json_body is not None:
         headers["Content-Type"] = "application/json"
+    # 出站边界净化：下游客户端的头一律不得带到上游。
+    headers = sanitize_upstream_headers(headers, profile=profile)
     tag = "raccoon#%s" % (account_id if account_id is not None else "-")
     started = time.perf_counter()
     try:
         from admin import http_shared
         with httpx.Client(follow_redirects=True,
-                          **http_shared.client_kwargs("raccoon", timeout=TIMEOUT)) as client:  # P3：共享连接池 + 共享 TLS 上下文 + 建连 10s（cookie 仍按请求隔离）
+                          **http_shared.client_kwargs(
+                              "raccoon", timeout=TIMEOUT,
+                              proxy=endpoints.egress_proxy())) as client:  # P3：共享连接池 + 共享 TLS 上下文 + 建连 10s（cookie 仍按请求隔离）
             resp = client.request(method, url, headers=headers,
                                   json=json_body, params=params)
     except httpx.HTTPError as exc:
@@ -617,21 +719,39 @@ class _StreamHandle:
 
 
 def open_stream(url: str, *, token: str, realm: str = "cn", json_body=None,
-                account_id: int | None = None, stats: dict | None = None) -> _StreamHandle:
+                account_id: int | None = None, stats: dict | None = None,
+                title: str = "", call_kind: str = "",
+                retry_count: int = 0) -> _StreamHandle:
     """发起流式请求，返回可逐行读取的句柄。
 
     上游要先看首帧：如果第一行就是 `{"code": 401xx}` 的信封错误，
     必须在**开始转发之前**就抛出来，否则客户端会收到一个「200 + 空流」。
     """
-    headers = endpoints.auth_headers(token, realm, profile="desktop")
+    headers = endpoints.auth_headers(token, realm, profile="desktop",
+                                    title=title, call_kind=call_kind,
+                                    retry_count=retry_count)
     headers["Content-Type"] = "application/json"
-    headers["Accept"] = "text/event-stream"
+    # 出站边界净化：下游客户端的头一律不得带到上游。
+    headers = sanitize_upstream_headers(headers, profile="desktop")
+    # `Accept: application/json` —— 与官方客户端**完全一致**。
+    #
+    # openai Python SDK 2.8.0 的 `BaseClient.default_headers` 就是
+    # `Accept: application/json`：**流式不靠 `Accept` 表达**，靠 body 里的
+    # `stream: true`。平台此前发 `text/event-stream`，与客户端不一致。
+    #
+    # 2026-12-28 08:34 实测（两次真实上游调用）：
+    #   Accept: text/event-stream → 200，正常 SSE
+    #   Accept: application/json  → 200，**同样返回 SSE**
+    # 上游只看 body 的 `stream` 字段，`Accept` 不参与判定 ⇒ 改它零风险。
+    headers["Accept"] = "application/json"
     # 计时起点：**发起请求之前**（不是开始读行时）。httpx 的 send 返回时
     # 已经收下响应头和首批缓冲字节，从那里起算会把 TTFT 记成几十毫秒。
     started = time.perf_counter()
     from admin import http_shared
     client_obj = httpx.Client(follow_redirects=True,
-                              **http_shared.client_kwargs("raccoon", timeout=TIMEOUT))  # P3：共享连接池 + 共享 TLS 上下文 + 建连 10s（cookie 仍按请求隔离）
+                              **http_shared.client_kwargs(
+                                  "raccoon", timeout=TIMEOUT,
+                                  proxy=endpoints.egress_proxy()))  # P3：共享连接池 + 共享 TLS 上下文 + 建连 10s（cookie 仍按请求隔离）
     try:
         request = client_obj.build_request("POST", url, headers=headers,
                                            json=json_body)

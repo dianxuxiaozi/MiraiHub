@@ -40,18 +40,35 @@ from admin.platform.raccoon.core import endpoints  # noqa: E402
 from admin.platform.raccoon.core import throttle  # noqa: E402
 
 #: 官方桌面客户端 chat 请求必带的客户端身份头
+#:
+#: ⚠️ **大小写与官方客户端逐字一致**（2026-12-28 第 2 批）：
+#:   `x-client-*`   小写    ← box_agent.client_info.ClientInfo
+#:   `X-RACCOON-*`  全大写  ← box_agent.llm.base.LLMClientBase._agent_headers
+#:   `X-Stainless-*` 大写   ← openai SDK 2.8.0 platform_headers
+#:
+#: ⚠️ `x-client-device-id` **不在此列**（2026-12-28 第 3 批修正）：
+#:   客户端的 `buildBoxAgentClientInfo()`（asar L3447397）产出的 meta 里
+#:   **没有 device_id** → `ClientInfo.from_meta` 读到空 →
+#:   `_clean_header_value('')` 返回 `''` → `headers_for_url` **跳过该头**。
+#:   也就是说官方客户端的 chat 请求**根本不发** `x-client-device-id`
+#:   （设备身份走 relay 那条链路的 `X-Client-Device-ID`）。
 DESKTOP_IDENTITY_HEADERS = (
-    "X-Client-Name",
-    "X-Client-Platform",
-    "X-Client-Version",
-    "X-Client-OS-Version",
-    "X-Client-Channel",
-    "X-Client-Device-Id",
-    "X-Raccoon-Session-Id",
-    "X-Raccoon-Turn-Id",
+    "x-client-name",
+    "x-client-platform",
+    "x-client-version",
+    "x-client-os-version",
+    "x-client-channel",
+    "X-RACCOON-Session-ID",
+    "X-RACCOON-Turn-ID",
 )
 
-#: openai SDK 的平台指纹
+#: openai SDK 的平台指纹（**大小写严格照抄**客户端实测清单）
+#:
+#: `platform_headers()` 是大写；`_build_headers()` 拼的两个是**小写**
+#: （`x-stainless-retry-count` / `x-stainless-read-timeout`）；
+#: 另外有 `X-Stainless-Async`。
+#:
+#: ⚠️ 客户端**不发** `X-Stainless-Request-Id`（那是 openai-node 的头）。
 STAINLESS_HEADERS = (
     "X-Stainless-Lang",
     "X-Stainless-Package-Version",
@@ -59,11 +76,12 @@ STAINLESS_HEADERS = (
     "X-Stainless-Arch",
     "X-Stainless-Runtime",
     "X-Stainless-Runtime-Version",
-    "X-Stainless-Retry-Count",
-    "X-Stainless-Request-Id",
+    "x-stainless-retry-count",
+    "x-stainless-read-timeout",
+    "X-Stainless-Async",
 )
 
-#: 浏览器画像才该有的头
+#: 浏览器（网页版）画像才有的头 —— 官方桌面客户端**一个都不带**
 BROWSER_ONLY_HEADERS = (
     "Accept-Language",
     "Sec-Ch-Ua",
@@ -74,6 +92,16 @@ BROWSER_ONLY_HEADERS = (
     "Sec-Fetch-Site",
     "Origin",
     "Referer",
+)
+
+#: 官方客户端的 Web API 走 **Electron 主进程的 Node undici fetch**，
+#: 实测（Node v22）原始头：`Authorization` + `accept: */*` +
+#: `accept-language: *` + `sec-fetch-mode: cors` + `user-agent: node`
+NODE_PROFILE_HEADERS = (
+    "accept",
+    "accept-language",
+    "sec-fetch-mode",
+    "user-agent",
 )
 
 
@@ -144,71 +172,114 @@ class DesktopProfileTests(unittest.TestCase):
 
 
 class WebProfileTests(unittest.TestCase):
-    """Web API（`profile="web"`）的浏览器画像。"""
+    """Web API（`profile="web"`）= 官方客户端的 **Node undici fetch** 画像。
+
+    官方客户端的这些接口由 Electron 主进程发出（`MobileRelayModelBindingResolver`
+    用全局 `fetch`，没有注入 `fetchImpl`），调用点只有 `Authorization` 一个
+    自定义头。Node v22 实测 undici 的原始头：
+
+        Authorization, accept: */*, accept-language: *,
+        sec-fetch-mode: cors, user-agent: node
+
+    平台此前发的是「Chrome 141 + Origin + Referer + 整组 sec-fetch-*」——
+    那是浏览器网页版的形态，真实客户端**一个浏览器头都不带**。
+    """
 
     def setUp(self):
         self.headers = endpoints.auth_headers(TOKEN, "cn", profile="web")
 
-    def test_browser_headers_present(self):
+    def test_node_profile_headers_present(self):
+        for name in NODE_PROFILE_HEADERS:
+            self.assertIn(name, self.headers, "undici 画像缺 %s" % name)
+
+    def test_accept_is_wildcard(self):
+        self.assertEqual(self.headers["accept"], "*/*")
+
+    def test_user_agent_is_node(self):
+        self.assertEqual(self.headers["user-agent"], "node")
+
+    def test_no_browser_only_headers(self):
+        """真实客户端一个浏览器头都不带 —— 带了就是自曝。"""
         for name in BROWSER_ONLY_HEADERS:
-            self.assertIn(name, self.headers, "浏览器画像缺 %s" % name)
-
-    def test_user_agent_is_browser(self):
-        self.assertIn("Chrome", self.headers["User-Agent"])
-
-    def test_origin_follows_origin_of(self):
-        self.assertEqual(self.headers["Origin"], endpoints.origin_of("cn"))
-        self.assertEqual(self.headers["Referer"],
-                         endpoints.origin_of("cn") + "/")
+            self.assertNotIn(name, self.headers,
+                             "官方客户端不带 %s" % name)
 
     def test_web_profile_has_no_client_identity_headers(self):
-        """Web API 走浏览器，不需要 `x-client-*` —— 与真实客户端一致。"""
+        """Web API 不带 `x-client-*` —— 与真实客户端一致。"""
         for name in DESKTOP_IDENTITY_HEADERS:
             self.assertNotIn(name, self.headers)
 
+    def test_browser_profile_can_be_restored_by_env(self):
+        """回退开关：`ADMIN_RACCOON_WEB_PROFILE=browser` 切回旧形态。"""
+        old = os.environ.get("ADMIN_RACCOON_WEB_PROFILE")
+        os.environ["ADMIN_RACCOON_WEB_PROFILE"] = "browser"
+        try:
+            import importlib
+            reloaded = importlib.reload(endpoints)
+            headers = reloaded.auth_headers(TOKEN, "cn", profile="web")
+            self.assertIn("Chrome", headers["User-Agent"])
+            self.assertEqual(headers["Origin"], reloaded.origin_of("cn"))
+        finally:
+            if old is None:
+                os.environ.pop("ADMIN_RACCOON_WEB_PROFILE", None)
+            else:
+                os.environ["ADMIN_RACCOON_WEB_PROFILE"] = old
+            import importlib
+            importlib.reload(endpoints)
+
 
 class IdentityStabilityTests(unittest.TestCase):
-    """设备 / 会话标识必须稳定，且每账号不同。"""
+    """设备 / 会话标识必须稳定，且每账号不同。
+
+    ⚠️ 2026-12-28 第 3 批：官方客户端的 chat 请求**不发**
+    `x-client-device-id`，所以默认只有**会话标识**需要稳定；
+    设备标识改为「env 显式指定才发」。
+    """
 
     def test_device_and_session_are_stable(self):
         first = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
         second = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
-        self.assertEqual(first["X-Client-Device-Id"],
-                         second["X-Client-Device-Id"])
-        self.assertEqual(first["X-Raccoon-Session-Id"],
-                         second["X-Raccoon-Session-Id"])
+        self.assertEqual(first["X-RACCOON-Session-ID"],
+                         second["X-RACCOON-Session-ID"])
+
+    def test_device_id_not_sent_by_default(self):
+        """官方客户端 chat **不发** `x-client-device-id`。
+
+        `buildBoxAgentClientInfo()` 不产出 device_id ⇒ 客户端清洗后为空 ⇒
+        `headers_for_url` 省略该头。平台多发一个就是露馅。
+        """
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertNotIn("x-client-device-id", headers)
 
     def test_turn_id_changes_per_request(self):
         first = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
         second = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
-        self.assertNotEqual(first["X-Raccoon-Turn-Id"],
-                            second["X-Raccoon-Turn-Id"])
+        self.assertNotEqual(first["X-RACCOON-Turn-ID"],
+                            second["X-RACCOON-Turn-ID"])
 
-    def test_different_accounts_get_different_device_ids(self):
-        """设备标识按账号（JWT 的 `sub`）派生 —— 不同账号不能共用同一台"设备"。"""
+    def test_different_accounts_get_different_session_ids(self):
+        """会话标识按账号（JWT 的 `sub`）派生 —— 不同账号不能共用同一会话。"""
         mine = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
         theirs = endpoints.auth_headers(
             _make_jwt(subject="pu-99999999-1111-2222-3333-444444444444"),
             "cn", profile="desktop")
-        self.assertNotEqual(mine["X-Client-Device-Id"],
-                            theirs["X-Client-Device-Id"])
-        self.assertNotEqual(mine["X-Raccoon-Session-Id"],
-                            theirs["X-Raccoon-Session-Id"])
+        self.assertNotEqual(mine["X-RACCOON-Session-ID"],
+                            theirs["X-RACCOON-Session-ID"])
 
-    def test_same_subject_same_device(self):
-        """同一账号（`sub` 相同）必须落到同一个设备标识。"""
+    def test_same_subject_same_session(self):
+        """同一账号（`sub` 相同）必须落到同一个会话标识。"""
         a = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
         b = endpoints.auth_headers(
             _make_jwt(subject="pu-00000000-0000-0000-0000-000000000001",
                       sid="ses-another"),
             "cn", profile="desktop")
-        self.assertEqual(a["X-Client-Device-Id"], b["X-Client-Device-Id"])
+        self.assertEqual(a["X-RACCOON-Session-ID"], b["X-RACCOON-Session-ID"])
 
     def test_env_override_wins(self):
         os.environ["ADMIN_RACCOON_CLIENT_DEVICE_ID"] = "fixed-device-id"
         try:
             headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
-            self.assertEqual(headers["X-Client-Device-Id"], "fixed-device-id")
+            self.assertEqual(headers["x-client-device-id"], "fixed-device-id")
         finally:
             os.environ.pop("ADMIN_RACCOON_CLIENT_DEVICE_ID", None)
 
@@ -216,8 +287,8 @@ class IdentityStabilityTests(unittest.TestCase):
         """解不出 JWT 时也不能崩，且仍然稳定。"""
         first = endpoints.auth_headers("not-a-jwt", "cn", profile="desktop")
         second = endpoints.auth_headers("not-a-jwt", "cn", profile="desktop")
-        self.assertEqual(first["X-Client-Device-Id"],
-                         second["X-Client-Device-Id"])
+        self.assertEqual(first["X-RACCOON-Session-ID"],
+                         second["X-RACCOON-Session-ID"])
 
 
 class GatewayCallSiteTests(unittest.TestCase):
@@ -457,6 +528,388 @@ class ThrottleTests(unittest.TestCase):
         response = gateway._fail(exc)
         self.assertEqual(response.status_code, 429)
         self.assertEqual(response.headers.get("Retry-After"), "42")
+
+
+class EgressProxyTests(unittest.TestCase):
+    """出站必须走**家宽代理**。
+
+    ## 这条锁的是 2026-12-28 修掉的真问题
+
+    `http_shared.client_kwargs(name, timeout=...)` **只有显式传 `proxy=` 时**
+    才会把代理装进 transport；而 httpx 的 `trust_env` 默认是 False，所以进程
+    env 里的 `HTTP_PROXY` / `HTTPS_PROXY` **默认完全不生效**。
+
+    改动前实测：`client_kwargs("raccoon")` 的出口是 `8.134.221.243`
+    （**阿里云 ECS 机房 IP**），不是家宽 `120.235.54.217`。
+    小浣熊的对话流量一直是从机房 IP 打出去的 —— 这是"批量脚本调用"
+    最典型的信号，也是上一轮排查误判为"已改成家宽出口"的地方。
+    """
+
+    def test_egress_proxy_prefers_platform_setting(self):
+        os.environ["MIRAIHUB_RACCOON_PROXY"] = "http://127.0.0.1:18080"
+        try:
+            self.assertEqual(endpoints.egress_proxy(),
+                             "http://127.0.0.1:18080")
+        finally:
+            os.environ.pop("MIRAIHUB_RACCOON_PROXY", None)
+
+    def test_egress_proxy_falls_back_to_env_proxy(self):
+        for name in ("MIRAIHUB_RACCOON_PROXY", "MIRAIHUB_HOME_EGRESS_PROXY"):
+            os.environ.pop(name, None)
+        os.environ["HTTPS_PROXY"] = "http://127.0.0.1:19099"
+        try:
+            self.assertEqual(endpoints.egress_proxy(), "http://127.0.0.1:19099")
+        finally:
+            os.environ.pop("HTTPS_PROXY", None)
+
+    def test_both_client_call_sites_pass_proxy(self):
+        """源码级：两处 `client_kwargs` 都必须传 `proxy=`。"""
+        src = (Path(__file__).resolve().parents[1] / "admin" / "platform" /
+               "raccoon" / "core" / "client.py").read_text(encoding="utf-8")
+        self.assertIn("proxy=endpoints.egress_proxy()", src)
+        self.assertEqual(src.count("proxy=endpoints.egress_proxy()"), 2,
+                         "raccoon 有两处出站（request_json / open_stream），"
+                         "两处都必须显式传 proxy=")
+
+
+class IdentifierShapeTests(unittest.TestCase):
+    """标识**形态**必须与官方客户端一致。
+
+    官方客户端的 id 不是随便一种 UUID：
+
+    * `X-RACCOON-Session-ID` / `X-RACCOON-Turn-ID` ← box-agent 的 **ULID**
+      （version 位 7，如 `01a2b081-9f36-7010-9c4a-de5499a4ba4a`）
+    * `x-client-device-id` ← 客户端 chat **不发**该头（见
+      `IdentityStabilityTests`）；平台若 env 指定了才发，那时按
+      uuid v4 形态（Electron `randomUUID()`）。
+
+    平台原来派生的是 `uuid5`（第三段首位 `5`）与 `uuid4`（`4`）——
+    头补齐了，id 形态却露馅。
+    """
+
+    UUID4 = r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+    ULID = r"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"
+
+    def test_device_id_absent_by_default(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertNotIn("x-client-device-id", headers)
+
+    def test_device_id_when_env_set_is_uuid4_shape(self):
+        os.environ["ADMIN_RACCOON_CLIENT_DEVICE_ID"] = (
+            "3f2b1c4d-5e6f-4a8b-9c0d-1e2f3a4b5c6d")
+        try:
+            headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+            self.assertRegex(headers["x-client-device-id"], self.UUID4)
+        finally:
+            os.environ.pop("ADMIN_RACCOON_CLIENT_DEVICE_ID", None)
+
+    def test_session_and_turn_are_ulid_shape(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        for name in ("X-RACCOON-Session-ID", "X-RACCOON-Turn-ID"):
+            self.assertRegex(headers[name], self.ULID)
+
+    def test_shape_is_stable_across_calls(self):
+        a = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        b = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(a["X-RACCOON-Session-ID"], b["X-RACCOON-Session-ID"])
+
+
+class AgentCorrelationHeaderTests(unittest.TestCase):
+    """`X-RACCOON-Title` 必发；`X-RACCOON-Call-Kind` **默认不发**。
+
+    ## ⚠️ 2026-12-28 第 3 批修正：Call-Kind 的语义反了
+
+    之前平台**无条件**发 `X-RACCOON-Call-Kind`，且给了一个客户端从来没有的
+    取值 `main_chat`。逐字节核对 box-agent 之后的真相：
+
+    * 客户端 `_agent_headers` 的规则是「**值 strip 后为空 → 整个头省略**」；
+    * 客户端的取值域只有 `title_generate` / `context_summary` / `utility`；
+    * **主对话轮根本不传 call_kind**
+      （`BoxACPAgent._prompt_for_session` 的
+      `set_request_context(session_id=…, turn_id=…, title=…)` 没有
+      call_kind 形参）⇒ 该头**不出现**。
+
+    ⇒ 平台主对话轮也应当**不发**这个头；工具/摘要类请求才按用途取值。
+    """
+
+    def test_title_present_by_default(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertTrue(headers.get("X-RACCOON-Title"))
+
+    def test_call_kind_absent_by_default(self):
+        """主对话轮**不发** `X-RACCOON-Call-Kind`。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertNotIn("X-RACCOON-Call-Kind", headers)
+
+    def test_call_kind_emitted_when_given(self):
+        """显式给出 call_kind 时才发（且必须是客户端的真实取值域）。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         call_kind="utility")
+        self.assertEqual(headers["X-RACCOON-Call-Kind"], "utility")
+
+    def test_call_kind_env_override(self):
+        os.environ["ADMIN_RACCOON_CALL_KIND"] = "context_summary"
+        try:
+            headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+            self.assertEqual(headers["X-RACCOON-Call-Kind"], "context_summary")
+        finally:
+            os.environ.pop("ADMIN_RACCOON_CALL_KIND", None)
+
+    def test_title_uses_given_value(self):
+        """非 ASCII 的标题按官方客户端语义转成 **utf-8 bytes**。
+
+        httpx 的 `_normalize_header_value` 对 `str` 用 ascii 编码 —— 中文会
+        直接抛 `UnicodeEncodeError`；只有传 `bytes` 才原样发出。官方客户端
+        `box_agent.llm.base.LLMClientBase._agent_headers` 就是这么做的
+        （`isascii` 判断 → `encode("utf-8")`）。
+        """
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         title="帮我看下这段代码")
+        self.assertEqual(headers["X-RACCOON-Title"],
+                         "帮我看下这段代码".encode("utf-8"))
+
+    def test_ascii_title_stays_str(self):
+        """ASCII 标题保持 str（与官方客户端一致：不 encode）。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         title="hello world")
+        self.assertEqual(headers["X-RACCOON-Title"], "hello world")
+        self.assertIsInstance(headers["X-RACCOON-Title"], str)
+
+    def test_chat_title_takes_first_user_message(self):
+        body = {"messages": [{"role": "system", "content": "sys"},
+                             {"role": "user", "content": "第一句"},
+                             {"role": "user", "content": "第二句"}]}
+        self.assertEqual(gateway._chat_title(body), "第一句")
+
+    def test_chat_title_default(self):
+        """缺省标题 = **`Box-Agent`**（客户端的兜底常量）。
+
+        客户端 `SessionBoundLLM.set_request_context` 在 `title.strip()`
+        为空时写 `_title = 'Box-Agent'`。之前的 `"New Chat"` 是平台自己
+        编的，客户端从来没有发过这个值。
+        """
+        self.assertEqual(gateway._chat_title({"messages": []}), "Box-Agent")
+
+
+class RetryCountHeaderTests(unittest.TestCase):
+    """换号重试时 `X-Stainless-Retry-Count` 必须如实递增。
+
+    openai SDK 每次内部重试都会把这个计数 +1；平台自己换号重试时
+    也应当如实反映，否则这个头就是个恒定值 —— 又一个"不是真客户端"的信号。
+    """
+
+    def test_retry_count_reflected(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                         retry_count=2)
+        self.assertEqual(headers["x-stainless-retry-count"], "2")
+
+    def test_gateway_passes_retry_count(self):
+        src = (Path(__file__).resolve().parents[1] / "admin" / "platform" /
+               "raccoon" / "gateway.py").read_text(encoding="utf-8")
+        self.assertIn("retry_count=tried", src)
+
+
+class UpstreamSanitizeTests(unittest.TestCase):
+    """出站边界净化：下游客户端的头一律不得带到上游。
+
+    MiraiHub 是多客户端网关 —— ZCode / Claude Code / Cursor / 各类 agent 用
+    **自己的** UA（`claude-cli/…`、`python-httpx/0.29.0`、`cursor/…`）来请求
+    `/v1`，而请求最终打到小浣熊上游。上游看到什么，决定它会不会判成
+    「异常调用行为」—— 所以下游的头**一个都不许出站**。
+    """
+
+    def test_drops_foreign_headers(self):
+        headers = client.sanitize_upstream_headers({
+            "Authorization": "Bearer x",
+            "User-Agent": "OpenAI/Python 2.8.0",
+            "X-Request-Id": "downstream-req-123",
+            "X-Client-Id": "claude-code",
+            "Cookie": "a=b",
+            "User-Agent": "OpenAI/Python 2.8.0",
+        })
+        self.assertNotIn("X-Request-Id", headers)
+        self.assertNotIn("X-Client-Id", headers)
+        self.assertNotIn("Cookie", headers)
+        self.assertEqual(headers["Authorization"], "Bearer x")
+
+    def test_rewrites_user_agent_to_our_profile(self):
+        headers = client.sanitize_upstream_headers(
+            {"User-Agent": "claude-cli/2.1.7 (external, cli)"},
+            profile="desktop")
+        self.assertEqual(headers["User-Agent"], "OpenAI/Python 2.8.0")
+        self.assertEqual(len([k for k in headers
+                              if k.lower() == "user-agent"]), 1)
+
+    def test_web_profile_ua_is_node(self):
+        headers = client.sanitize_upstream_headers(
+            {"user-agent": "python-httpx/0.29.0"}, profile="web")
+        self.assertEqual(headers.get("User-Agent")
+                         or headers.get("user-agent"), "node")
+
+    def test_real_headers_pass_through(self):
+        """平台自己构造的头必须**一个不少**地通过净化。"""
+        src = endpoints.auth_headers(TOKEN, "cn", profile="desktop",
+                                     title="标题")
+        out = client.sanitize_upstream_headers(dict(src), profile="desktop")
+        for name in src:
+            self.assertIn(name, out)
+
+
+class HeaderCaseFidelityTests(unittest.TestCase):
+    """头名大小写必须与官方客户端逐字一致。
+
+    HTTP 头本身大小写不敏感，但上游若按**原始报文**做风控指纹，
+    大小写就是指纹的一部分。
+    """
+
+    def test_client_headers_lowercase(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        for name in ("x-client-name", "x-client-platform", "x-client-version",
+                     "x-client-os-version", "x-client-channel"):
+            self.assertIn(name, headers)
+            self.assertNotIn(name.upper(), headers)
+
+    def test_raccoon_headers_uppercase(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        for name in ("X-RACCOON-Session-ID", "X-RACCOON-Turn-ID",
+                     "X-RACCOON-Title"):
+            self.assertIn(name, headers)
+
+    def test_stainless_headers_keep_sdk_case(self):
+        """头名大小写必须与 openai SDK 2.8.0 完全一致。
+
+        2026-12-28 在客户端自己的运行时里跑 openai 2.8.0 拦截真实请求得到：
+        `platform_headers()` 全大写、`_build_headers()` 的两个是**小写**。
+        """
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        for name in ("X-Stainless-Lang", "X-Stainless-Package-Version",
+                     "X-Stainless-OS", "X-Stainless-Arch",
+                     "X-Stainless-Runtime", "X-Stainless-Runtime-Version",
+                     "x-stainless-retry-count", "x-stainless-read-timeout",
+                     "X-Stainless-Async"):
+            self.assertIn(name, headers)
+
+    def test_no_request_id_header(self):
+        """openai **Python** SDK 不发 `X-Stainless-Request-Id`。
+
+        那是 openai-node 的头；客户端（Python）从不发 —— 多发一个
+        客户端没有的头，就是"不是这个客户端发出来的"信号。
+        """
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertNotIn("X-Stainless-Request-Id", headers)
+        self.assertNotIn("x-stainless-request-id", headers)
+
+    def test_stainless_arch_is_other_amd64(self):
+        """Windows 上 `platform.machine()` = "AMD64"，SDK 归一成 other:amd64。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(headers["X-Stainless-Arch"], "other:amd64")
+
+    def test_runtime_version_matches_client(self):
+        """客户端 box-agent-acp.exe 内嵌 Python 3.12.13（python312.dll 实测）。"""
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(headers["X-Stainless-Runtime-Version"], "3.12.13")
+
+
+class ClientIdentityValueTests(unittest.TestCase):
+    """客户端身份头的**取值**必须与官方客户端一致（2026-12-28 第 3 批）。
+
+    ## 这三个值之前取错了字段
+
+    官方客户端 1.3.7 的 `buildBoxAgentClientInfo()`（asar L3447397）取值链：
+
+        name     = package.json 的 **name**        = "@raccoon/office-desktop"
+        platform = `desktop-{os}-{arch}`           = "desktop-windows-x64"
+        version  = normalizeClientVersion(1.3.7)   = "v1.3.7"（强制加 v）
+
+    平台之前用的是 `raccoon-work`（那是 package.json 的 **`clientName`**，
+    也是 relay WSS 硬编码的 `X-App-Id` —— **串了字段**）、`desktop-windows`
+    （少了 arch 段）、`1.3.7`（少了 `v` 前缀）。
+
+    ⚠️ `v` 前缀**只属于 box-agent 这条链路**：Electron relay 的
+    `X-Client-Version` 直接取 `app.getVersion()`，不带 `v`。
+    """
+
+    def test_client_name_is_package_json_name(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(headers["x-client-name"], "@raccoon/office-desktop")
+
+    def test_client_platform_includes_arch(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(headers["x-client-platform"], "desktop-windows-x64")
+
+    def test_client_version_has_v_prefix(self):
+        """版本必须带 `v` 前缀。
+
+        客户端 `normalizeClientVersion()` 强制加 `v`；
+        `headers_for_url` 的正则 `v?(0|[1-9][0-9]*)\\.(…)` 校验后**仍加** `v`。
+        校验不过（不是三段 semver）时该头**整个消失** —— 所以形态必须对。
+        """
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="desktop")
+        self.assertEqual(headers["x-client-version"], "v1.3.7")
+        self.assertRegex(headers["x-client-version"],
+                         r"^v\d+\.\d+\.\d+$")
+
+
+class WhitelistParityTests(unittest.TestCase):
+    """出站白名单必须与「画像实际产出的头」**同源**。
+
+    ## 这条曾经是现网 bug
+
+    白名单漏了 `accept-language` / `sec-fetch-mode` / 浏览器头 / `x-org-code`
+    ⇒ `endpoints.auth_headers()` 明明产出它们，出站净化却**丢掉**：
+
+      * web 画像（undici）实际只发出 `accept` + `user-agent`，画像残缺；
+      * `ADMIN_RACCOON_WEB_PROFILE=browser` 切回浏览器画像时所有浏览器头
+        被全部丢掉 —— 切了等于没切；
+      * `X-Org-Code` 永远发不出去。
+
+    白名单与产出不同源 ⇒ 净化把画像改坏了。
+    """
+
+    def _passes(self, headers, profile):
+        out = client.sanitize_upstream_headers(dict(headers), profile=profile)
+        return out
+
+    def test_undici_profile_headers_survive_sanitize(self):
+        headers = endpoints.auth_headers(TOKEN, "cn", profile="web")
+        out = self._passes(headers, "web")
+        for name in ("accept", "accept-language", "sec-fetch-mode",
+                     "user-agent"):
+            self.assertIn(name, out, "undici 画像的 %s 被净化丢了" % name)
+
+    def test_browser_profile_headers_survive_sanitize(self):
+        old = os.environ.get("ADMIN_RACCOON_WEB_PROFILE")
+        os.environ["ADMIN_RACCOON_WEB_PROFILE"] = "browser"
+        try:
+            import importlib
+            reloaded = importlib.reload(endpoints)
+            headers = reloaded.auth_headers(TOKEN, "cn", profile="web")
+            out = self._passes(headers, "web")
+            for name in ("Accept-Language", "Sec-Ch-Ua", "Sec-Fetch-Dest",
+                         "Sec-Fetch-Mode", "Sec-Fetch-Site", "Origin",
+                         "Referer"):
+                self.assertIn(name, out,
+                              "浏览器画像的 %s 被净化丢了" % name)
+        finally:
+            if old is None:
+                os.environ.pop("ADMIN_RACCOON_WEB_PROFILE", None)
+            else:
+                os.environ["ADMIN_RACCOON_WEB_PROFILE"] = old
+            import importlib
+            importlib.reload(endpoints)
+
+    def test_org_code_header_allowed(self):
+        """`X-Org-Code`（企业身份）必须在白名单里，否则永远发不出去。"""
+        self.assertIn("x-org-code", client._ALLOWED_UPSTREAM_HEADERS)
+
+    def test_web_profile_headers_survive_sanitize(self):
+        """两个画像**自己产出的头**都必须原样通过净化。"""
+        for profile in ("web", "desktop"):
+            headers = endpoints.auth_headers(TOKEN, "cn", profile=profile)
+            out = self._passes(headers, profile)
+            for name in headers:
+                self.assertIn(name, out,
+                              "%s 画像的 %s 被净化丢了" % (profile, name))
 
 
 if __name__ == "__main__":
