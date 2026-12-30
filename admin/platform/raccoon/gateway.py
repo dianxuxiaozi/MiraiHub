@@ -34,6 +34,7 @@ from admin.platform import shared
 from admin import http_shared
 from admin.platform import protocol_bridge as bridge
 from admin.platform.raccoon.core import client
+from admin.platform.raccoon.core import throttle
 from admin.platform.raccoon.services import accounts as raccoon_accounts
 
 logger = logging.getLogger("admin.platform.raccoon.gateway")
@@ -186,6 +187,36 @@ def _client_ip(request) -> str:
         return ""
 
 
+def _chat_title(body: dict) -> str:
+    """本次对话的标题 —— 固定为客户端的兜底常量 `Box-Agent`。
+
+    ## 为什么不再从「首条 user 消息」推导（2026-12-28）
+
+    之前这里取首条 user 消息的前 64 个字符。两个问题，一个是致命的：
+
+    1. **致命**：ZCode 走 `/v1/responses`，首条 user 消息是
+       `<system-reminder>\n# Environment\nYou have been invoked in ...` ——
+       换行原样进到 `X-RACCOON-Title`，httpx 发包前校验失败：
+
+           LocalProtocolError: Illegal header value b'<system-reminder>\n# Environment\n...'
+
+       请求根本没出网 ⇒ 网关 502 ⇒ 小浣熊经 ZCode **完全无法使用**
+       （2026-12-28 19:51 起，19:51:57 / 19:52:03 / 19:52:13 三次）。
+    2. 官方客户端发的是**会话标题**（单行短句），不是用户正文原样；
+       把提示词 / 环境片段带给上游既不忠实，也外泄上下文。
+
+    ## 为什么缺省值是 `Box-Agent`
+
+    客户端的兜底常量就是它 —— `SessionBoundLLM.set_request_context` 在
+    `title.strip()` 为空时写 `_title = 'Box-Agent'`
+    （box-agent/llm/llm_wrapper.py）。之前的 `"New Chat"` 是平台自己编的，
+    客户端**从来没有**发过这个值。
+
+    ⇒ 直接用这个常量；要换值走 `ADMIN_RACCOON_CLIENT_TITLE`。
+    """
+    return raccoon_accounts.endpoints.DEFAULT_CHAT_TITLE
+
+
 def _fail(exc: client.UpstreamError) -> JSONResponse:
     """把上游错误转成响应。
 
@@ -216,6 +247,29 @@ def _fail(exc: client.UpstreamError) -> JSONResponse:
             extra["upstream_code"] = exc.code
         return shared.upstream_error_response(
             exc, platform=PUBLIC, hint=hint, extra=extra)
+
+    # ------------------------------------------------------------------
+    # 本地节流命中（请求**未**发往上游）
+    # ------------------------------------------------------------------
+    #
+    # 上游 200109 的触发条件是「单账号累计几十次对话」（实测 85 分钟 38 次），
+    # 不是速率。本平台在**请求上游之前**按账号做了频率闸（core/throttle.py），
+    # 命中时既不打上游、也不让它变成裸 429 —— 附带 Retry-After，让调用方
+    # 按节奏退避，而不是反复重试把账号继续往阈值上推。
+    if getattr(exc, "kind", "") == "rate" and getattr(exc, "retry_after", None):
+        retry_after = int(getattr(exc, "retry_after", 0) or 0)
+        response = shared.upstream_error_response(
+            exc, platform=PUBLIC,
+            hint=("小浣熊单账号的调用频次已达本地上限（用于避开上游 200109 风控），"
+                  "本次请求未发往上游。请按 Retry-After 退避重试，"
+                  "或在控制台为小浣熊导入更多账号以提高并发配额。"),
+            extra={"retryable": True, "retry_after": retry_after,
+                   "local_throttle": True})
+        try:
+            response.headers["Retry-After"] = str(retry_after)
+        except Exception:  # noqa: BLE001
+            pass
+        return response
 
     # ------------------------------------------------------------------
     # 账号被风控临时限制（上游 200109）
@@ -912,12 +966,29 @@ def _attempt(db, request, key, body: dict, realm: str):
             continue
         started = time.perf_counter()
         try:
+            # 本地节流：**在请求上游之前**拦。上游 200109 的阈值是
+            # 「单账号累计几十次对话」，速率不是问题；没有这道闸，号池只有一个
+            # 账号时十几分钟就会把号再打到封禁线上。
+            try:
+                throttle.acquire(int(account.id or 0))
+            except throttle.Throttled as exc:
+                shared.release(account)
+                exclude.add(account.id)
+                tried += 1
+                quota_only = False
+                last_error = client.UpstreamError(str(exc), kind="rate",
+                                                  status=429)
+                last_error.retry_after = exc.retry_after
+                continue
             data = raccoon_accounts.ensure_token(db, account)
+            throttle.mark_started(int(account.id or 0))
             result = client.request_json(
                 "POST",
                 raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                 token=raccoon_accounts.token_of(data), realm=realm,
-                json_body=body, account_id=int(account.id or 0))
+                json_body=body, account_id=int(account.id or 0),
+                profile="desktop", title=_chat_title(body),
+                retry_count=tried)
             return result, account, started
         except client.UpstreamError as exc:
             shared.release(account)
@@ -1126,6 +1197,13 @@ async def _forward_stream(body: dict, request):
         exclude: set[int] = set()
         last_error = None
         started = time.perf_counter()
+        #: 换号重试计数 —— 同时作为出站头 `X-Stainless-Retry-Count`
+        #: （SDK 语义：每重试一次 +1）。
+        #:
+        #: ⚠️ 同步路径 `_attempt()` 里本来就有 `tried`，**流式路径原来没有** ——
+        #: 2026-12-28 加 `retry_count=tried` 时漏了这里，一进来就 NameError，
+        #: 流式请求全挂 502。这里补齐，语义与同步路径一致。
+        tried = 0
 
         for _ in range(MAX_ATTEMPTS):
             account = await asyncio.to_thread(shared.select_account,
@@ -1138,11 +1216,32 @@ async def _forward_stream(body: dict, request):
                 continue
             leased = True
             try:
+                # 同非流式路径：节流在**请求上游之前**生效。
+                #
+                # ⚠️ 必须 `to_thread`：`throttle.acquire()` 在等最小间隔时是
+                # `time.sleep()`，而这里是**事件循环线程**。直接调用会把整个
+                # loop 按住（默认 2s，最坏 `max_wait_seconds()`），期间本进程
+                # 承载的所有平台、所有用户请求与健康检查全部停摆 ——
+                # 这个网关是单进程（`admin.managed_worker`）。
+                try:
+                    await asyncio.to_thread(throttle.acquire,
+                                            int(account.id or 0))
+                except throttle.Throttled as exc:
+                    shared.release(account)
+                    leased = False
+                    last_error = client.UpstreamError(str(exc), kind="rate",
+                                                      status=429)
+                    last_error.retry_after = exc.retry_after
+                    exclude.add(account.id)
+                    tried += 1
+                    continue
                 data = await asyncio.to_thread(raccoon_accounts.ensure_token, db, account)
+                throttle.mark_started(int(account.id or 0))
                 upstream = await http_shared.run_blocking(client.open_stream,
                     raccoon_accounts.endpoints.llm_base_of(realm) + "/chat/completions",
                     token=raccoon_accounts.token_of(data), realm=realm,
                     json_body=body, account_id=int(account.id or 0), stats=stats,
+                    title=_chat_title(body), retry_count=tried,
                                on_orphan=http_shared.close_quietly)
                 break
             except client.UpstreamError as exc:
@@ -1154,6 +1253,7 @@ async def _forward_stream(body: dict, request):
                     cool_seconds=_cool_seconds(exc))
                 last_error = exc
                 exclude.add(account.id)
+                tried += 1
             except Exception as exc:  # noqa: BLE001
                 shared.release(account)
                 leased = False
@@ -1167,6 +1267,7 @@ async def _forward_stream(body: dict, request):
                 last_error = client.UpstreamError(
                     "小浣熊调用异常（%s）" % type(exc).__name__, kind="upstream")
                 exclude.add(account.id)
+                tried += 1
     except _BadRequest as exc:
         # 客户端错误：释放已持有资源（此处通常没有），关 db，回 400。
         if leased and account is not None:
