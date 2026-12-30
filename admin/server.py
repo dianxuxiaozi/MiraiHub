@@ -1442,6 +1442,10 @@ app.include_router(public_auth_router)
 # join 总闸：状态 / 开关 / 签发访问链接 + 公开的票据兑换端点。
 from admin.routers import join_gate as join_gate_api
 app.include_router(join_gate_api.router)
+# 使用条款：首次使用必须勾选才能进后台。记录落 SystemSetting（admin/access/terms.py），
+# 门页与登录闸在这里接入 —— 前端勾选框只是体验，真正的闸在后端。
+from admin.routers import terms as terms_router
+app.include_router(terms_router.router)
 
 
 @app.on_event("startup")
@@ -1781,6 +1785,7 @@ def _warn_weak_password_once(password: str) -> None:
 async def login(
     username: str = Form(...),
     password: str = Form(...),
+    accept_terms: str = Form(""),
     request: Request = None,
 ):
     """登录入口（异步外壳）。
@@ -1806,10 +1811,12 @@ async def login(
         )
     if wait > 0:
         await asyncio.sleep(wait)
-    return await run_in_threadpool(_login_sync, username, password, request, ip)
+    return await run_in_threadpool(_login_sync, username, password, request, ip,
+                                   accept_terms)
 
 
-def _login_sync(username: str, password: str, request: Request, ip: str):
+def _login_sync(username: str, password: str, request: Request, ip: str,
+                accept_terms: str = ""):
     fingerprint = _login_fingerprint(request) if request else None
     # 登录失败锁定默认关闭（ADMIN_LOGIN_RATE_LIMIT=1 才启用，见 config.py）。
     # 关闭时仍有：上面的递增延迟、失败告警、abuse_guard 的鉴权失败封禁。
@@ -1838,11 +1845,42 @@ def _login_sync(username: str, password: str, request: Request, ip: str):
         logger.warning("后台登录失败 ip=%s username=%s fp=%s recent=%d",
                        ip, username[:40], fingerprint or "-", recent)
         raise HTTPException(status_code=401, detail="用户名或密码错误")
+    # ---- 使用条款闸（密码正确之后、发会话之前）----
+    #
+    # 位置是刻意的，两头都有理由：
+    #   * 放在密码校验**之后** —— 没勾选的人不该因为在登录页反复试密码而被
+    #     记失败、被递增延迟；
+    #   * 放在发会话**之前** —— 没勾选就拿不到 Cookie。前端那个勾选框只是入口，
+    #     真正的闸在这里：勾选框被删、被 JS 改成恒真、直接 curl 打接口，全都
+    #     过不去。这就是「已告知」这件事能留下的证据。
+    from admin.access import terms as terms_mod
+    if not terms_mod.is_truthy(accept_terms):
+        logger.warning("后台登录被条款闸拦下（未勾选） ip=%s username=%s",
+                       ip, username[:40])
+        raise HTTPException(
+            status_code=400,
+            detail="请先阅读并勾选同意《使用条款与免责声明》后再登录",
+        )
     # 密码正确：清空成对与 IP 全局计数（指纹维度也一并清，避免误伤后续正常登录）。
     clear_failures(ip, username, fingerprint)
     clear_login_delay(ip, username)
     logger.info("后台登录成功 ip=%s fp=%s", ip, fingerprint or "-")
     _warn_weak_password_once(password)
+
+    # 首次登录才落记录：之后每次登录不覆盖，保留最初那次的时间戳。
+    # 条款版本升号后 `is_accepted` 变假，下次登录会重新写一条 —— 正是想要的。
+    try:
+        _terms_db = SessionLocal()
+        try:
+            if not terms_mod.is_accepted(_terms_db):
+                terms_mod.accept(
+                    _terms_db, ip=ip, via="login",
+                    user_agent=(request.headers.get("user-agent", "") if request else ""),
+                )
+        finally:
+            _terms_db.close()
+    except Exception:  # noqa: BLE001 - 记录写不进去不该挡登录
+        logger.warning("写入使用条款接受记录失败（不影响登录）", exc_info=True)
 
     # ---- 建会话 + 下发 HttpOnly Cookie（响应体里**不再返回 token**）----
     #
@@ -2298,6 +2336,26 @@ def admin_index(request: Request):
             _log_ui_missing()
             raise HTTPException(status_code=404)
         return FileResponse(login, headers=dict(_UI_HTML_HEADERS))
+
+    # 已登录 → 再过一道条款闸。未接受（或条款升了版本）就发门页，不发控制台。
+    # 这一层兜的是**所有绕过登录接口的路径**：桌面壳/安卓的 local_shell 免登令牌、
+    # 本机回环免登、X-Admin-Token 编程调用、以及升级前就已存在的旧会话 Cookie。
+    # 它和 `_login_sync` 里那道闸互不替代：一个管「新会话」，一个管「已有会话」。
+    from admin.access import terms as terms_mod
+    if not terms_mod.accepted_now():
+        from admin.routers.terms import render_gate_html
+
+        gate_html, csrf_to_set = render_gate_html(request)
+        gate = HTMLResponse(gate_html, headers=dict(_UI_HTML_HEADERS))
+        if csrf_to_set:
+            # 本机回环免登 / 桌面壳 / 安卓壳可能从来没有过 wb_csrf（它们不走
+            # 登录表单）。门页的双提交校验需要这个值，所以现发一枚并回写。
+            gate.set_cookie(
+                key=session_store.CSRF_COOKIE, value=csrf_to_set, httponly=False,
+                samesite="strict", secure=_is_https(request), path="/",
+                max_age=settings.JWT_EXPIRE_HOURS * 3600)
+        return gate
+
     return FileResponse(ui_root / "index.html", headers=dict(_UI_HTML_HEADERS))
 
 

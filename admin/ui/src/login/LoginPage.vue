@@ -28,6 +28,23 @@ const version = ref('')
 const usernameEl = ref<HTMLInputElement | null>(null)
 const passwordEl = ref<HTMLInputElement | null>(null)
 
+/**
+ * 使用条款的强制勾选。
+ *
+ * 前端这一层只负责「让人看见并明确点一下」；真正拦人的是后端
+ * `POST /api/login` 的 accept_terms 校验 —— 没带这个字段拿不到会话，
+ * 所以勾选框被删掉也绕不过去。文案与条款列表都来自 `GET /api/terms`，
+ * 保证和后端门页、README 用的是同一份。
+ */
+const acceptTerms = ref(false)
+const termsOpen = ref(false)
+const termsInfo = ref<{ title: string; version: string; label: string; clauses: string[] }>({
+  title: '使用条款与免责声明',
+  version: '',
+  label: '我已阅读并同意全部条款',
+  clauses: [],
+})
+
 const errorVisible = computed(() => Boolean(errorText.value))
 
 function fingerprint(): string {
@@ -60,9 +77,14 @@ async function submit(): Promise<void> {
     errorText.value = '请输入用户名和密码'
     return
   }
+  // 先拦一道本地提示，省一次往返；后端仍会独立校验，这里不是闸。
+  if (!acceptTerms.value) {
+    errorText.value = '请先阅读并勾选同意《' + termsInfo.value.title + '》后再登录'
+    return
+  }
   submitting.value = true
   try {
-    const body = new URLSearchParams({ username: name, password: pass })
+    const body = new URLSearchParams({ username: name, password: pass, accept_terms: '1' })
     const headers: Record<string, string> = { 'Content-Type': 'application/x-www-form-urlencoded' }
     const fp = fingerprint()
     if (fp) headers['X-Browser-Fingerprint'] = fp
@@ -97,6 +119,19 @@ onMounted(() => {
     })
     .catch(() => {
       version.value = ''
+    })
+  // 条款文案从后端取：登录页、门页、README 共用同一份，改措辞不用改三处。
+  void http<{ title?: string; version?: string; label?: string; clauses?: string[] }>('GET', '/api/terms')
+    .then((payload) => {
+      termsInfo.value = {
+        title: String(payload?.title || termsInfo.value.title),
+        version: String(payload?.version || ''),
+        label: String(payload?.label || termsInfo.value.label),
+        clauses: Array.isArray(payload?.clauses) ? payload.clauses.map(String) : [],
+      }
+    })
+    .catch(() => {
+      /* 取不到不影响勾选：后端仍会按同一版本校验 */
     })
 })
 </script>
@@ -175,6 +210,16 @@ onMounted(() => {
             <span class="login__input-wrap"><LockKeyhole :size="17" aria-hidden="true" /><input ref="passwordEl" v-model="password" name="password" class="login__input" type="password" autocomplete="current-password" placeholder="请输入密码" :aria-invalid="errorVisible || undefined" :aria-describedby="errorVisible ? 'login-error' : undefined" @keydown.enter.prevent="submit" /></span>
           </label>
 
+          <div class="login__terms">
+            <label class="login__agree">
+              <input v-model="acceptTerms" type="checkbox" name="accept_terms" value="1" />
+              <span>我已阅读并同意<button type="button" class="login__terms-link" :aria-expanded="termsOpen" @click="termsOpen = !termsOpen">《{{ termsInfo.title }}》</button></span>
+            </label>
+            <ul v-if="termsOpen && termsInfo.clauses.length" class="login__clauses">
+              <li v-for="(clause, i) in termsInfo.clauses" :key="i">{{ clause }}</li>
+            </ul>
+          </div>
+
           <p v-if="errorVisible" id="login-error" class="login__error" role="alert">{{ errorText }}</p>
           <button class="login__submit" type="submit" :disabled="submitting" :aria-busy="submitting"><span>{{ submitting ? '正在登录…' : '登录控制台' }}</span><span v-if="submitting" class="login__spinner" aria-hidden="true" /><ArrowRight v-else :size="18" aria-hidden="true" /></button>
           <div class="login__divider" />
@@ -202,6 +247,14 @@ onMounted(() => {
 .login__panel{width:100%;max-width:426px;justify-self:end}.login__card{position:relative;isolation:isolate;overflow:hidden;display:grid;gap:24px;width:100%;padding:30px 34px 28px;background:var(--surface);border:1px solid var(--border);border-radius:24px;box-shadow:var(--shadow-2),inset 0 1px 0 color-mix(in srgb,var(--fg) 4%,transparent)}.login__card::before{content:'';position:absolute;top:0;left:24%;right:24%;height:1px;background:linear-gradient(90deg,transparent,var(--cosmic-light),transparent);opacity:.6}
 .login__card-top{display:flex;justify-content:space-between;align-items:center;gap:12px}.login__access{display:inline-flex;align-items:center;gap:7px;color:var(--fg-muted);font-size:10px}.login__card-index{font-size:9px;letter-spacing:1.7px;color:var(--fg-faint)}.login__head{padding:16px 0 8px}.login__welcome{font-size:11px;color:var(--fg-muted);margin:0 0 10px}.login__title{font-size:28px;font-weight:500;line-height:1.35;letter-spacing:-1px;margin:0 0 12px;color:var(--fg)}.login__sub{font-size:11px;line-height:1.8;color:var(--fg-muted);margin:0}
 .login__field{display:grid;gap:9px;min-width:0}.login__label{font-size:11px;font-weight:500;line-height:1.6;color:var(--fg-2)}.login__input-wrap{display:flex;align-items:center;gap:11px;height:48px;border:1px solid var(--border);border-radius:10px;background:var(--surface-2);color:var(--fg-faint);padding:0 14px;transition:background 200ms,border-color 200ms,box-shadow 200ms}.login__input-wrap>svg{flex:none}.login__input-wrap:hover{border-color:var(--border-strong)}.login__input-wrap:focus-within{border-color:var(--brand);box-shadow:0 0 0 3px var(--ring);background:var(--surface);color:var(--brand)}.login__input{width:100%;min-width:0;height:100%;border:0;outline:0;background:transparent;color:var(--fg);font:inherit;font-size:12px;padding:0}.login__input::placeholder{color:var(--fg-faint)}
+.login__terms{display:grid;gap:10px}
+.login__agree{display:flex;align-items:flex-start;gap:9px;font-size:11px;line-height:1.75;color:var(--fg-2);cursor:pointer;user-select:none}
+.login__agree>input{margin:3px 0 0;width:14px;height:14px;flex:none;accent-color:var(--brand);cursor:pointer}
+.login__terms-link{border:0;background:none;padding:0;font:inherit;color:var(--brand);cursor:pointer;text-decoration:underline;text-underline-offset:2px}
+.login__terms-link:hover{color:var(--brand-hover)}
+.login__terms-link:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.login__clauses{display:grid;gap:6px;margin:0;padding:10px 12px 10px 26px;max-height:168px;overflow:auto;background:var(--surface-2);border:1px solid var(--border);border-radius:9px;font-size:10px;line-height:1.75;color:var(--fg-muted)}
+.login__clauses li::marker{color:var(--cosmic-light)}
 .login__error{font-size:11px;line-height:1.8;background:var(--danger-soft);color:var(--danger);border-radius:9px;padding:10px 12px;margin:0;overflow-wrap:anywhere}.login__submit{display:flex;justify-content:center;align-items:center;gap:16px;min-height:48px;margin-top:3px;width:100%;padding:12px 18px;border:1px solid var(--brand);border-radius:10px;background:var(--brand);color:var(--brand-fg);font:inherit;font-size:12px;font-weight:500;cursor:pointer;transition:background 200ms,border-color 200ms,transform 200ms,box-shadow 200ms;box-shadow:inset 0 1px 0 #ffffff21}.login__submit svg{transition:transform 240ms}.login__submit:hover:not(:disabled){background:var(--brand-hover);border-color:var(--brand-hover);box-shadow:0 5px 20px color-mix(in srgb,var(--brand) 12%,transparent)}.login__submit:hover svg{transform:translateX(4px)}.login__submit:active:not(:disabled){transform:translateY(1px)}.login__submit:focus-visible{outline:2px solid var(--brand);outline-offset:4px}.login__submit:disabled{opacity:.65;cursor:wait}.login__spinner{width:15px;height:15px;border:1.5px solid currentColor;border-right-color:transparent;border-radius:50%;animation:login-orbit 800ms linear infinite}
 .login__divider{height:1px;background:var(--border-soft);margin-top:2px}.login__foot{display:flex;align-items:center;justify-content:center;gap:7px;font-size:10px;line-height:1.8;color:var(--fg-muted);margin:0}.login__card-orbit{position:absolute;right:-75px;bottom:-80px;width:200px;height:200px;stroke:var(--cosmic-light);stroke-width:.7;opacity:.12;pointer-events:none;z-index:-1}.login__panel-foot{display:flex;align-items:center;justify-content:center;gap:10px;flex-wrap:wrap;margin:22px 0 0;font-size:8px;letter-spacing:1.6px;line-height:1.8;color:var(--fg-faint)}.login__panel-foot>span{width:3px;height:3px;background:var(--fg-faint);border-radius:50%}
 .login__bottom{display:flex;align-items:center;justify-content:space-between;gap:20px;width:100%;max-width:1440px;margin:0 auto;padding:22px 0;border-top:1px solid var(--border-soft);color:var(--fg-faint);font-size:10px;line-height:1.7}.login__version{margin-left:8px;font-variant-numeric:tabular-nums}
