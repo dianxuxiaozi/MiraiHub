@@ -19,7 +19,8 @@
 2. **话术随机**：从一批办公场景问题里挑，不是每天发 "hi"；
 3. **不是 100% 每天必做**：默认 85% 概率，偶尔跳过一天更像人；
 4. **量要小但真实**：`max_tokens` 默认 96，真的生成一小段；
-5. **偶尔追问一句**：20% 概率在同一会话里补一句，像真人接着问；
+5. **偶尔追问一句**：20% 概率在同一会话里补一句，像真人接着问
+   （追问要另领一个 run —— 上游的 run 是一轮生成结束就封的任务）；
 6. **会话生命周期照客户端走**：`running` → `completed` 上报，不是发完就跑。
 
 ## 与其它任务的分工
@@ -29,8 +30,8 @@
     wps_lingxi_activity    每天真发一条对话（本文，**不能省**）
     wps_lingxi_ban_recheck 失效/禁用账号复检（能通就恢复）
 
-一次活动只花一次对话的钱（一个 run 内多次调用只扣一次，见 README），
-比起号被封了重新搞，这个成本可以忽略。
+一轮生成就是一个 run、就是一次对话的钱（`client.take_run` 取走即作废，
+见其中的实测记录）。比起号被封了重新搞，这个成本可以忽略。
 """
 from __future__ import annotations
 
@@ -64,7 +65,7 @@ DEFAULT_GAP_SECONDS = 2.6
 DEFAULT_MAX_TOKENS = 320
 #: 兜底重试的 max_tokens（第一次因 `finish_reason=length` 截断时用）。
 RETRY_MAX_TOKENS = 640
-#: 追问概率（同一 run 内再发一句，成本不变，画像更真）。
+#: 追问概率（同一会话里再发一句；run 已经用掉了，会另领一个，画像更真）。
 FOLLOW_UP_PROBABILITY = 0.20
 
 #: 办公场景提问池：灵犀是 WPS 的办公助手，问这些最自然。
@@ -239,25 +240,40 @@ def activate_account(db, account, *, prompt: str | None = None,
     text = prompt or random.choice(PROMPTS)
     tokens = max_tokens or random.randint(max(16, _max_tokens() // 2), _max_tokens())
     started = time.perf_counter()
-    run = None
     result: dict = {}
+
+    def _generate(collect_body: dict) -> dict:
+        """一次生成 = 一个 run。
+
+        上游的 run 是「一次任务」，跑完就封：在同一个 run 上再发一次
+        `chat/completions` 必回 `409 ResourceConflict`「资源已存在」
+        （2026-12-31 实测，见 `client.take_run` 的注释）。所以截断重试和
+        追问都必须各领一个新 run —— 多花的是这一次生成的智点，不是 run。
+        """
+        run = client.take_run(cookie, model,
+                              messages=collect_body.get("messages"))
+        try:
+            client.update_execution_status(cookie, run, "running")
+        except Exception:  # noqa: BLE001 - 状态上报失败不阻塞对话
+            pass
+        try:
+            return client.collect(cookie, run, collect_body, model=model)
+        finally:
+            try:
+                client.update_execution_status(cookie, run, "completed")
+            except Exception:  # noqa: BLE001
+                pass
 
     try:
         body = {"model": model,
                 "messages": [{"role": "user", "content": text}],
                 "max_tokens": tokens, "stream": False}
         payload, dropped, elided = protocol.prepare_agent_body(dict(body))
-        run = client.ensure_run(cookie, model,
-                                messages=body["messages"])
-        try:
-            client.update_execution_status(cookie, run, "running")
-        except Exception:  # noqa: BLE001 - 状态上报失败不阻塞对话
-            pass
-        result = client.collect(cookie, run, payload, model=model)
+        result = _generate(payload)
 
         # **截断重试**：reasoning 把 max_tokens 吃满时上游只回
         # `finish_reason=length` + 空 content，这不是「上游没答」，
-        # 是预算给少了。同一个 run 内补一次更大的预算即可，不额外计费。
+        # 是预算给少了。换一个新 run 补一次更大的预算。
         if not _first_text(result) and _truncated(result):
             bigger = max(RETRY_MAX_TOKENS, tokens * 2)
             retry_body = {"model": model,
@@ -266,9 +282,9 @@ def activate_account(db, account, *, prompt: str | None = None,
             retry_payload, _, _ = protocol.prepare_agent_body(dict(retry_body))
             logger.info("灵犀活跃被 max_tokens 截断，提额重试 acc=%s %d->%d",
                         account.id, tokens, bigger)
-            result = client.collect(cookie, run, retry_payload, model=model)
+            result = _generate(retry_payload)
 
-        # 偶尔追问一句：同一 run 内多一轮，成本不变，画像更像真人
+        # 偶尔追问一句：新 run 里再发一轮，画像更像真人（run 不可复用）。
         follow_up = ""
         if humanize.human_probability(FOLLOW_UP_PROBABILITY):
             follow_up = "再简短一点，控制在两句话内。"
@@ -279,11 +295,7 @@ def activate_account(db, account, *, prompt: str | None = None,
                                         {"role": "user", "content": follow_up}],
                            "max_tokens": max(16, tokens // 2), "stream": False}
             follow_payload, _, _ = protocol.prepare_agent_body(dict(follow_body))
-            client.collect(cookie, run, follow_payload, model=model)
-        try:
-            client.update_execution_status(cookie, run, "completed")
-        except Exception:  # noqa: BLE001
-            pass
+            _generate(follow_payload)
 
         answer = _first_text(result)
         if not answer:

@@ -1655,6 +1655,15 @@ def _startup():
     except Exception:
         logger.debug("客户端路径覆盖预热失败", exc_info=True)
 
+    # Turing X-Device-Token 常驻刷新：官方令牌约 5 分钟过期，按 ~225s 周期后台刷新，
+    # 避免 CN 国内号因缺少新鲜设备风控令牌在数次对话后被上游吊销 refresh token。
+    try:
+        from admin.platform.workbuddy.core import turing_token
+
+        turing_token.start_auto_refresh()
+    except Exception:
+        logger.debug("Turing 设备令牌预热启动失败", exc_info=True)
+
     # 客户端版本发现（出站 UA 与桌面事件指纹靠它）只影响日志与准确的 UA，
     # 但代价可能是扫盘 + 读 22MB 的 codebuddy.js。**不挡就绪**：丢到后台线程。
     # 显示「兜底」就说明没找到本机安装包，属于需要关注的状态，日志里仍然可见。

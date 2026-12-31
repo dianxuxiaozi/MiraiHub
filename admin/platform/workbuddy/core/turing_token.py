@@ -56,15 +56,27 @@ def _helper_path() -> Path:
 
 _HELPER = _helper_path()
 
-#: 成功结果的缓存时长（秒）。Turing SDK 自身也有缓存，这里再兜一层避免频繁 fork node。
-_CACHE_TTL = 600
-#: 失败结果的负缓存时长（秒）。必须有：否则每个请求都会同步 fork 一次 node。
-_FAIL_TTL = 300
-#: 单次 node 调用的硬超时（秒）。
+#: 成功结果的缓存时长（秒）。官方 Turing v3 令牌约 5 分钟（300s）过期，
+#: 参考实现统一按 **4 分钟（240s）** 刷新，留足余量；绝不缓存 10 分钟用到过期令牌。
+def _cache_ttl() -> float:
+    try:
+        raw = float((os.getenv("ADMIN_WB_TURING_TTL") or "").strip() or 240)
+    except (TypeError, ValueError):
+        raw = 240.0
+    return max(30.0, min(240.0, raw))
+
+
+_CACHE_TTL = 240  # 兼容外部直接读常量；运行期一律走 _cache_ttl()
+#: 失败结果的负缓存时长（秒）。避免每个请求都 fork node，但过期后必须能自动恢复。
+_FAIL_TTL = 60
+#: 单次 node 调用的硬超时（秒）。正常毫秒级返回。
 _RUN_TIMEOUT = 8
+#: 请求路径上冷缓存同步等待单次取值的预算（秒）：超时就回退空值，不拖垮对话。
+_SYNC_WAIT_TIMEOUT = 6.0
 
 _cache: dict = {"token": None, "ts": 0.0, "fail_ts": 0.0}
 _lock = threading.Lock()
+_fetch_lock = threading.Lock()
 _warm_lock = threading.Lock()
 
 
@@ -85,28 +97,9 @@ def _mark_failure(now: float) -> None:
         _cache["ts"] = 0.0
 
 
-def get_device_token(force: bool = False) -> str | None:
-    """返回本机设备风控 Token；取不到返回 None。
-
-    force=True 时忽略缓存（含负缓存），重新向 SDK 索取（用于排查 / 测试）。
-    """
-    if os.getenv("WORKBUDDY_ANDROID") == "1":
-        return None
+def _fetch_from_sdk(force: bool) -> str | None:
+    """真正 fork node 拉 SDK 的慢路径（内部由 `_fetch_lock` 串行化）。"""
     now = time.time()
-    if not force:
-        with _lock:
-            if _cache["token"] and now - _cache["ts"] < _CACHE_TTL:
-                return _cache["token"]
-            # 负缓存命中：直接返回，避免在请求路径上同步 fork node 阻塞事件循环。
-            if _cache["fail_ts"] and now - _cache["fail_ts"] < _FAIL_TTL:
-                return None
-
-        # A cache miss must never fork Node synchronously inside the ASGI event loop.
-        # Serve the last token while a single background worker refreshes it.
-        warmup()
-        with _lock:
-            return _cache["token"]
-
     node = _node_bin()
     if not node or not _HELPER.is_file():
         _mark_failure(now)
@@ -167,13 +160,82 @@ def get_device_token(force: bool = False) -> str | None:
     return token
 
 
-def warmup() -> None:
-    """在后台线程里预热一次 token。
+def get_device_token(force: bool = False, sync_timeout: float | None = None) -> str | None:
+    """返回**未过期**的本机设备风控 Token；取不到返回 None（绝不返回超龄旧令牌）。
 
-    启动时调用。这样「第一次请求」不必在事件循环里承担 fork node 的阻塞；
-    服务器上没有桌面端时，也会顺手把负缓存填上，让后续请求直接走快速失败分支。
-    幂等：重复调用只会真正执行一次（由 `_warm_lock` 保证）。
+    * `force=True`：忽略缓存（含负缓存），立即同步向 SDK 索取（排查 / 测试 / 预热）。
+    * `force=False`：缓存新鲜（< `_cache_ttl()`，默认 240s）直接命中；冷缓存或过期时
+      在有界时间内同步取一次（默认最多 `_SYNC_WAIT_TIMEOUT` 秒，可用 `sync_timeout` 调），
+      多个并发调用共享同一次子进程执行；只有超时/失败才返回 None。
     """
+    if os.getenv("WORKBUDDY_ANDROID") == "1":
+        return None
+    ttl = _cache_ttl()
+    now = time.time()
+    if not force:
+        with _lock:
+            if _cache["token"] and now - _cache["ts"] < ttl:
+                return _cache["token"]
+            if _cache["fail_ts"] and now - _cache["fail_ts"] < _FAIL_TTL:
+                return None
+
+    budget = _SYNC_WAIT_TIMEOUT if sync_timeout is None else max(0.1, float(sync_timeout))
+    if not _fetch_lock.acquire(timeout=budget):
+        # 别的线程正在拉取且超时：宁可本次不带（或带仍在 240s 内的旧值），绝不无限阻塞。
+        with _lock:
+            ts = float(_cache.get("ts") or 0.0)
+            if _cache["token"] and time.time() - ts < ttl:
+                return _cache["token"]
+        return None
+    try:
+        if not force:
+            # 双检：等锁期间别的线程很可能已经把新令牌拉好了。
+            with _lock:
+                now2 = time.time()
+                if _cache["token"] and now2 - _cache["ts"] < ttl:
+                    return _cache["token"]
+                if _cache["fail_ts"] and now2 - _cache["fail_ts"] < _FAIL_TTL:
+                    return None
+        return _fetch_from_sdk(force)
+    finally:
+        _fetch_lock.release()
+
+
+def start_auto_refresh(interval_seconds: float | None = None) -> None:
+    """启动后台常驻刷新器：每 ~4 分钟（令牌到期前）刷新一次内存缓存。
+
+    幂等。这样稳态下请求路径永远命中热缓存（毫秒级返回），不必现场 fork node。
+    """
+    global _auto_started
+    if os.getenv("WORKBUDDY_ANDROID") == "1":
+        return
+    with _lock:
+        if globals().get("_auto_started"):
+            return
+        _auto_started = True
+
+    def _loop() -> None:
+        while True:
+            try:
+                tok = get_device_token(force=True)
+                if not tok:
+                    # 无桌面 SDK 的环境不要高频重试
+                    time.sleep(max(60.0, float(os.getenv("ADMIN_WB_TURING_FAIL_RETRY", "300"))))
+                    continue
+            except Exception:
+                pass
+            try:
+                interval = float(interval_seconds) if interval_seconds else (_cache_ttl() - 15.0)
+            except (TypeError, ValueError):
+                interval = 225.0
+            time.sleep(max(30.0, interval))
+
+    t = threading.Thread(target=_loop, daemon=True, name="wb-turing-autorefresh")
+    t.start()
+
+
+def warmup() -> None:
+    """后台预热一次 token（供启动时调用，幂等）。"""
     def _run() -> None:
         try:
             get_device_token(force=True)
@@ -210,7 +272,7 @@ def status() -> dict:
     with _lock:
         token_ts = float(_cache.get("ts") or 0.0)
         fail_ts = float(_cache.get("fail_ts") or 0.0)
-        has_token = bool(_cache.get("token")) and now - token_ts < _CACHE_TTL
+        has_token = bool(_cache.get("token")) and now - token_ts < _cache_ttl()
         failure_cached = bool(fail_ts) and now - fail_ts < _FAIL_TTL
     node = _node_bin()
     return {
@@ -220,4 +282,6 @@ def status() -> dict:
         "node_available": bool(node),
         "helper_available": _HELPER.is_file(),
         "cached_failure": failure_cached,
+        "token_age_seconds": round(now - token_ts, 1) if token_ts else None,
+        "cache_ttl_seconds": _cache_ttl(),
     }

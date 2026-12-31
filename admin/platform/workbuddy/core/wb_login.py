@@ -329,6 +329,30 @@ def resolve_account_uid(account: dict | None, token: dict | str | None) -> str:
     return _account_uid(account) or account_uid_from_token(token)
 
 
+def desktop_presence_headers_allowed() -> bool:
+    """登录链要不要发**桌面在线设备头**（`X-Device-Id` / `X-Channel-Device-Id`
+    / `X-Device-Name`）。
+
+    对应参考实现 hub v2.9.6（整合 PR #289 / #290）修正的那个不一致：
+    只声明「我是这台桌面设备」却从来不做 `sessions/report` + `heartbeat`，
+    在上游看是「自称桌面端但没有设备会话」的自相矛盾组合，是 12153 的常见
+    触发面。所以收紧时只要「会话上报 + 心跳都开着」才发。
+
+    **默认保持既有行为**（照发）：登录链能不能过是硬要求，静默改它比这条
+    一致性风险更糟。要按 hub 的口径收紧，显式设
+    `ADMIN_WB_PRESENCE_STRICT=1` + `ADMIN_WB_PRESENCE=1` + `ADMIN_WB_PRESENCE_LOOP=1`。
+    """
+    raw = (os.getenv("ADMIN_WB_PRESENCE_STRICT") or "").strip().lower()
+    if raw not in ("1", "on", "true", "yes", "strict"):
+        return True
+    try:
+        from admin.platform.workbuddy.core import session_presence
+
+        return bool(session_presence.enabled() and session_presence.loop_enabled())
+    except Exception:                                          # noqa: BLE001
+        return True
+
+
 # ---------------------------------------------------------------------------
 # 登录会话（纯内存，process-local）
 # ---------------------------------------------------------------------------
@@ -466,7 +490,7 @@ class PhoneLoginSession:
             h["X-Device-Id-List"] = json.dumps(
                 {"qimei36": qimei_value}, ensure_ascii=False,
                 separators=(",", ":"))
-        if device:
+        if device and desktop_presence_headers_allowed():
             from admin.platform.workbuddy.core import device_id as _devid
 
             try:
@@ -482,6 +506,14 @@ class PhoneLoginSession:
             h["X-No-User-Id"] = "true"
             h["X-No-Enterprise-Id"] = "true"
             h["X-No-Department-Info"] = "true"
+        # 授权链必须携带真实 Turing 设备令牌，让上游 OAuth 会话绑定到本机设备。
+        try:
+            from admin.platform.workbuddy.core import device_token_store as _dts
+            _dt = _dts.token_for(self.device_uid or str((self.device_profile or {}).get("uid") or ""))
+            if _dt:
+                h["X-Device-Token"] = _dt
+        except Exception:
+            pass
         h.update(extra or {})
         return h
 
@@ -1439,7 +1471,10 @@ def _finish_with_signin_ticket(sess: PhoneLoginSession, ticket: str) -> dict:
         "refreshExpiresIn": obj.get("refresh_expires_in") or 0,
         "tokenType": str(obj.get("token_type") or "Bearer"),
         "enterpriseId": str(obj.get("enterprise_id") or ""),
-        "sessionState": sess.signin_state,
+        # 凭证的 sessionState 必须与 AT JWT 的 sid 一致（官方真机口径），
+        # 不能塞 auth-v2 登录中间态的 18 位 signin_state。
+        "sessionState": str((_token_claims(obj.get("access_token")) or {}).get("sid")
+                            or obj.get("session_state") or ""),
     }
     return _finish_with_token(sess, token)
 

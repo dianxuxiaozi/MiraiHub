@@ -132,6 +132,15 @@ export interface AccountItem {
   device_source?: string
   device_bound_at?: string | null
   device_rotated_at?: string | null
+  /** WorkBuddy 凭证 JWT 里携带的登录会话信息（登录 IP、真实设备、方式、时间）。 */
+  login_ip?: string
+  login_ip_location?: string
+  login_terminal?: string
+  login_method?: string
+  login_device_id?: string
+  login_auth_at?: string
+  /** 档案里登记的设备号（发起 auth/state 用的身份）；生效值见 device_id。 */
+  profile_device_id?: string
   /** 平台自定义附加信息（FreeCode 的邀请码/链接）。 */
   invite_code?: string
   invite_url?: string
@@ -639,6 +648,15 @@ export interface AccountRow extends Record<string, unknown> {
   /** 设备身份（没有就是空串；不是所有平台都有）。 */
   deviceId: string
   deviceSource: string
+  /** 档案里登记的设备号（与 deviceId 不同时，后者是 JWT 会话设备）。 */
+  deviceProfileId: string
+  /** 登录 IP 与设备会话信息（JWT 解析；老凭证无这些 claim 时为空串）。 */
+  loginIp: string
+  loginIpLocation: string
+  loginTerminal: string
+  loginMethod: string
+  loginDeviceId: string
+  loginAuthAt: string
   /** 账号所属平台的邀请码 / 邀请链接（FreeCode 这类；没有就是空串）。 */
   inviteCode: string
   inviteUrl: string
@@ -764,6 +782,13 @@ export function toAccountRows(
       boundKeyName: String(item.bound_key_name || ''),
       deviceId: String(item.device_id || ''),
       deviceSource: String(item.device_source || ''),
+      deviceProfileId: String(item.profile_device_id || ''),
+      loginIp: String(item.login_ip || ''),
+      loginIpLocation: String(item.login_ip_location || ''),
+      loginTerminal: String(item.login_terminal || ''),
+      loginMethod: String(item.login_method || ''),
+      loginDeviceId: String(item.login_device_id || ''),
+      loginAuthAt: String(item.login_auth_at || ''),
       inviteCode: String(item.invite_code || ''),
       inviteUrl: String(item.invite_url || ''),
       inviteEditable: Boolean(item.invite_editable),

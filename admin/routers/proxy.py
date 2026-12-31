@@ -438,6 +438,12 @@ def _upstream_extra_headers(request: Request, purpose: str = "conversation",
     del body  # conversation/turn are resolved once per gateway request
     headers = identity.identity_headers(purpose)
     headers.update(identity.trace_headers(conversation, turn))
+    uid = getattr(account, "uid", "") or ""
+    if uid:
+        enterprise = (getattr(account, "enterprise_id", "") or "").strip()
+        is_ent = bool(enterprise and enterprise.lower() not in ("personal", "none"))
+        headers.update(identity.auth_identity_headers(uid, enterprise, private_data=is_ent))
+    headers["X-Domain"] = "www.workbuddy.cn"
     # 设备号：**这个账号自己的** qimei36（见 core/qimei.py）。
     # 共用一串 = 全池绑在同一台机器上，一个号出事其余连坐；所以由 uid 派生。
     headers.update(identity.device_headers(
@@ -1456,11 +1462,18 @@ def _classify_error(status: int, body: str) -> str:
     body_l = (body or "").lower()
     code = _json_code(body)
 
+    from admin.networking.upstream_auth_guard import (
+        known_request_anomaly, is_explicit_token_revoked)
+    # 上游边缘明确回 `error="invalid_token"` / `Session has been revoked` 时，
+    # 这是一条已作废的凭证（哪怕 body 是 HTML），优先判 session_dead 走 refresh 求证，
+    # 绝不进 upstream_auth_anomaly 留下 active 死号。
+    if status in (401, 403) and is_explicit_token_revoked(body):
+        return "session_dead"
+
     # A gateway can reject the request shape with a 401/403.  In particular,
     # the upstream returns ``401 {"message":"not_found"}`` when an
     # unsupported authentication header is present.  That is not evidence
     # that the account session was deleted.
-    from admin.upstream_auth_guard import known_request_anomaly
     if known_request_anomaly(status, body):
         return "upstream_auth_anomaly"
 
@@ -1663,6 +1676,16 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
     """
     now = datetime.utcnow()
     status = status or upstream_errors.http_status(msg)
+    # 单会话顶替优先于一切判死：本机官方客户端后登录同号时，网关这条旧会话
+    # 收到的 401（哪怕带 invalid_token）都不是号废了，绝不可禁用。
+    if kind == "session_dead" and status in (401, 403):
+        try:
+            from admin.platform.workbuddy.core import session_guard
+            if session_guard.is_superseded(acc, status):
+                kind = "session_superseded"
+                msg = (session_guard.message(acc) or msg or "本机客户端已登录该账号")[:255]
+        except Exception:
+            pass
     if kind == "session_dead":
         from admin.upstream_auth_guard import known_request_anomaly
         if known_request_anomaly(status, msg):
@@ -1839,6 +1862,19 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.breaker_fails = 0
         acc.last_err_at = now
         acc.last_err_msg = (msg or "account fault")[:255]
+    elif kind == "session_superseded":
+        # 本机客户端占用会话：短冷却、清零死号计数、不禁用、不自动重登。
+        try:
+            wait = int(os.getenv("ADMIN_WB_SESSION_SUPERSEDED_COOL", "120") or 120)
+        except (TypeError, ValueError):
+            wait = 120
+        wait = max(5, min(1800, wait))
+        acc.cool_kind = "session_superseded"
+        acc.cool_until = now + timedelta(seconds=wait)
+        acc.session_dead_fails = 0
+        acc.err_count = 0
+        acc.last_err_at = now
+        acc.last_err_msg = (msg or "本机客户端已登录该账号")[:255]
     elif kind == "session_dead":
         # 走到这里说明**已经用 refresh 求证过**（见函数开头）：只有应用层明确拒绝
         # 才算死。剩下的只是「多快禁用」的口径，对齐参考实现
@@ -1855,9 +1891,14 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.cool_kind = "session_dead"
         acc.last_err_at = now
         acc.last_err_msg = (msg or "session dead")[:255]
-        terminal = status in (401, 403) and (
+        from admin.networking.upstream_auth_guard import is_explicit_token_revoked as _rev
+        terminal = (status in (401, 403) and (
             _json_code(msg) == "12153"
-            or "offline user session" in (msg or "").lower())
+            or "offline user session" in (msg or "").lower()
+            or "session has been revoked" in (msg or "").lower()
+            or "refresh token revoked" in (msg or "").lower()
+            or 'error="invalid_token"' in (msg or "").lower())) or (
+            status in (401, 403) and _rev(msg) and "refresh token revoked" in (msg or "").lower())
         threshold = max(3, settings.SESSION_DEAD_THRESHOLD)
         if terminal or acc.session_dead_fails >= threshold:
             acc.status = "disabled"
@@ -2180,10 +2221,31 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
 
 
 def _headers_for_attempt(sess, extra):
+    merged_extra = dict(extra or {})
+    # 兜底：即便调用方没传 account（如部分 responses/messages 分支），也从会话补出
+    # 5.13.2 要求的 X-Auth-Method / X-Userinfo / 企业号 X-Private-Data。
+    if "X-Auth-Method" not in merged_extra and "x-auth-method" not in {k.lower() for k in merged_extra}:
+        try:
+            cm = getattr(sess, "cm", None)
+            s = cm._session() if cm is not None else {}
+            uid = str(((s or {}).get("account") or {}).get("uid") or getattr(sess, "_uid", lambda: "")() or "")
+            ent = str(((s or {}).get("account") or {}).get("enterpriseId") or "").strip()
+            merged_extra.update(identity.auth_identity_headers(
+                uid, ent, private_data=(True if ent and ent.lower() != "personal" else None)))
+            merged_extra.setdefault("X-Domain", "www.workbuddy.cn")
+        except Exception:
+            pass
+    # 5.13.x chat 不再发 acp-connection-id；X-Domain 必须指向 workbuddy.cn（CN 站）。
+    for key in list(merged_extra.keys()):
+        if key.lower() == "acp-connection-id":
+            merged_extra.pop(key, None)
+        elif key.lower() == "x-domain":
+            merged_extra[key] = "www.workbuddy.cn"
+    from admin.platform.workbuddy.core.device_id import strip_forbidden_headers
     prepared = getattr(sess, '_gateway_headers', None)
     if isinstance(prepared, dict):
-        return {**prepared, **extra}
-    return sess.get_headers(extra=extra)
+        return strip_forbidden_headers({**prepared, **merged_extra})
+    return strip_forbidden_headers(sess.get_headers(extra=merged_extra))
 
 
 async def _blocking_call(fn, *args, on_cancel=None, **kwargs):
@@ -3422,6 +3484,8 @@ async def chat_completions(
                                 if r.status_code >= 400:
                                     detail = await r.aread()
                                     text = detail[:65536].decode(errors="ignore") if isinstance(detail, bytes) else str(detail)[:65536]
+                                    from admin.upstream_auth_guard import with_auth_challenge
+                                    text = with_auth_challenge(getattr(r, 'headers', None), text)
                                     kind = _classify_error(r.status_code, text)
                                     await _blocking_call(_apply_account_policy, db2, acc_i, kind, r.status_code, text,
                                                           model=m, reset_at=_error_reset_at(getattr(r, "headers", None), text))
@@ -4015,7 +4079,8 @@ async def responses_proxy(
                                 if "11148" in r.text or "tool calls and tool results" in r.text:
                                     _logger.warning("[forward] tool-pairing diag | %s", _tool_diag(body))
                             if r.status_code >= 400:
-                                text = r.text[:65536]
+                                from admin.upstream_auth_guard import with_auth_challenge
+                                text = with_auth_challenge(getattr(r, 'headers', None), r.text[:65536])
                                 kind = _classify_error(r.status_code, text)
                                 await _blocking_call(_apply_account_policy, db2, acc_i, kind, r.status_code, text,
                                                       model=m, reset_at=_error_reset_at(getattr(r, "headers", None), text))
@@ -4194,6 +4259,8 @@ async def responses_proxy(
                                 if r.status_code >= 400:
                                     detail = await r.aread()
                                     text = detail[:65536].decode(errors="ignore") if isinstance(detail, bytes) else str(detail)[:65536]
+                                    from admin.upstream_auth_guard import with_auth_challenge
+                                    text = with_auth_challenge(getattr(r, 'headers', None), text)
                                     kind = _classify_error(r.status_code, text)
                                     await _blocking_call(_apply_account_policy, db2, acc_i, kind, r.status_code, text,
                                                           model=m, reset_at=_error_reset_at(getattr(r, "headers", None), text))
@@ -4514,7 +4581,8 @@ async def anthropic_messages(
                                 if "11148" in r.text or "tool calls and tool results" in r.text:
                                     _logger.warning("[forward] tool-pairing diag | %s", _tool_diag(body))
                             if r.status_code >= 400:
-                                text = r.text[:65536]
+                                from admin.upstream_auth_guard import with_auth_challenge
+                                text = with_auth_challenge(getattr(r, 'headers', None), r.text[:65536])
                                 kind = _classify_error(r.status_code, text)
                                 await _blocking_call(_apply_account_policy, db2, acc_i, kind, r.status_code, text,
                                                       model=m, reset_at=_error_reset_at(getattr(r, "headers", None), text))
@@ -4705,6 +4773,8 @@ async def anthropic_messages(
                                 if r.status_code >= 400:
                                     detail = await r.aread()
                                     text = detail[:65536].decode(errors="ignore") if isinstance(detail, bytes) else str(detail)[:65536]
+                                    from admin.upstream_auth_guard import with_auth_challenge
+                                    text = with_auth_challenge(getattr(r, 'headers', None), text)
                                     _logger.warning("[forward-cc-stream] upstream %s | body=%s", r.status_code, text[:400])
                                     if "11148" in text or "tool calls and tool results" in text:
                                         _logger.warning("[forward-cc-stream] tool-pairing diag | %s", _tool_diag(body))

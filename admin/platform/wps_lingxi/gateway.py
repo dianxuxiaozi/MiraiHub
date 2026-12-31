@@ -11,8 +11,10 @@
 
 1. **上游不是 OpenAI 帧**：正文在 `choices[].text`（不是 `delta.content`），
    收尾靠 `finish_reason` 非空（上游不发 `[DONE]`，本地补）。
-2. **一个 run 覆盖多次调用**：建会话 + 领 run 的结果按「账号 × 模型」缓存
-   1 小时，命中就只打第 ③ 步，少扣一次智点。
+2. **一个 run 只服务一轮生成**：上游的 run 是一次任务，跑完就封 —— 在同一
+   个 run 上再发一次对话必回 `409 ResourceConflict`「资源已存在」。所以每个
+   请求都 `client.take_run()` 领自己的 run（会话仍按账号复用 24 小时），
+   万一还是撞上 409，就当「run 失效」重建一次再试（见 `_retryable`）。
 3. **审核拦截要单独成一类**：`AuditFailed` 是上游内容审核，换号没用，
    直接 400 报给客户端，不重试、不重建会话。
 
@@ -58,10 +60,13 @@ MAX_ATTEMPTS = 4
 #: mode / base 全无效），留在候选集里只会让每次请求多花 2 秒再失败。
 #: network / upstream 是传输或上游侧问题，只记账不冷却账号。
 _COOL = {"auth": 900, "rate": 300, "quota": 3600, "network": 0,
-         "audit": 0, "fatal": 0, "upstream": 0, "permission": 3600}
+         "audit": 0, "fatal": 0, "upstream": 0, "permission": 3600,
+         # run 冲突是本地调度问题，不是号的问题：不冷却、也不计号错误。
+         "conflict": 0}
 
 #: 不能换号重试的 kind（换号也没用，纯粹浪费上游调用）。
 #: `permission` **不在**这里 —— 它就是最典型的「换号就好」。
+#: `conflict`（run 已经用过了）也不在这里：先换新 run，还冲突再换号。
 _NO_ROTATE = ("audit", "fatal")
 
 _SENTINEL = object()
@@ -149,6 +154,15 @@ def _has_content(result: dict) -> bool:
         "stop", "length", "tool_calls", "content_filter")
 
 
+def _retryable(exc: client.UpstreamError) -> bool:
+    """能不能靠「换一个新 run（必要时连会话一起）」自愈。
+
+    * `looks_stale`：上游说会话 / run 不存在 → 连会话一起重建；
+    * `is_conflict`：上游说「资源已存在」→ 这个 run 已经跑过一轮，只换 run。
+    """
+    return client.looks_stale(exc.message) or client.is_conflict(exc.message)
+
+
 def _bill(key, account, model, result, *, request, started=None, error="",
           stats: dict | None = None):
     try:
@@ -179,6 +193,34 @@ def _bill(key, account, model, result, *, request, started=None, error="",
         logger.exception("灵犀记账失败")
 
 
+def _with_run(cookie: str, upstream_model: str, body: dict, opener):
+    """领一个**独占**的 run 去跑一次上游，撞上 run 冲突就换新 run 再来一次。
+
+    `opener(run)` 负责真正发请求：流式返回 `(gen, first)`，非流式返回结果 dict。
+
+    为什么两条通路共用这一个函数：上游的 run 是「一次任务」，跑完就封，
+    同一个 run 上第二次生成必回 `409 ResourceConflict`「资源已存在」
+    （2026-12-31 实测，见 `client.take_run`）。以前流式 / 非流式各写一份
+    「run 失效重建」的判断，改一处忘另一处就只剩一半保护 —— 而这次线上
+    出问题的正好是流式那条。
+    """
+    retried = False
+    while True:
+        # 每个请求领自己的 run，别跨请求复用（复用它就会 409）。
+        run = client.take_run(cookie, upstream_model,
+                              messages=body.get("messages"))
+        try:
+            return opener(run)
+        except client.UpstreamError as exc:
+            # run 冲突 / 会话失效 → 重建一次；审核拦截绝不重建（换 run 也没用）。
+            if retried or exc.kind == "audit" or not _retryable(exc):
+                raise
+            retried = True
+            # 会话失效要连会话一起丢；单纯 run 冲突只换 run，会话还能继续用。
+            client.forget_run(cookie, upstream_model,
+                              drop_session=client.looks_stale(exc.message))
+
+
 # ---------------------------------------------------------------- 非流式
 def _attempt(db, request, key, body: dict, realm: str):
     """选号 + 租约 + 调上游（换号重试）。"""
@@ -207,21 +249,10 @@ def _attempt(db, request, key, body: dict, realm: str):
             if dropped or elided:
                 logger.info("灵犀提示词裁剪 acc=%s 省略 %d 条、截断 %d 条",
                             account.id, dropped, elided)
-            retried = False
-            while True:
-                run = client.ensure_run(cookie, upstream_model,
-                                        messages=body.get("messages"))
-                try:
-                    result = client.collect(cookie, run, payload,
-                                            model=upstream_model)
-                    break
-                except client.UpstreamError as exc:
-                    # 会话失效 → 重建一次；审核拦截绝不重建
-                    if retried or exc.kind == "audit" \
-                            or not client.looks_stale(exc.message):
-                        raise
-                    retried = True
-                    client.forget_run(cookie, upstream_model)
+            result = _with_run(
+                cookie, upstream_model, body,
+                lambda run: client.collect(cookie, run, payload,
+                                           model=upstream_model))
             result["model"] = model or result.get("model")
             if not _has_content(result):
                 shared.release(account)
@@ -239,7 +270,10 @@ def _attempt(db, request, key, body: dict, realm: str):
             shared.note_failure(
                 db, account, kind=exc.kind, detail=exc.detail or exc.message,
                 status=exc.status, model=model, public_platform=PUBLIC,
-                cool_seconds=_COOL.get(exc.kind, 0))
+                cool_seconds=_COOL.get(exc.kind, 0),
+                # 409 资源已存在 = 我们自己的 run 调度问题，不是这个号的错，
+                # 不能计进 err_count（否则好号会被 409 刷成坏号）。
+                count_error=exc.kind != "conflict")
             # 403 PermissionDenied = 这个号的 AI 面被禁，多半连带那台设备
             # 一起被记了：换一台干净的留着解封后用（有冷却，禁言期不会反复换）。
             if exc.kind == "permission":
@@ -362,28 +396,20 @@ async def _forward_stream(body: dict, request):
                 if not cookie:
                     raise client.UpstreamError("账号缺少 Cookie，请重新导入",
                                                status=401, kind="auth")
-                retried = False
-                while True:
-                    run = client.ensure_run(cookie, upstream_model,
-                                            messages=body.get("messages"))
-                    try:
-                        gen, first = _open_stream_sync(
-                            cookie, run, payload, upstream_model,
-                            int(account.id or 0), started, stats)
-                        break
-                    except client.UpstreamError as exc:
-                        if retried or exc.kind == "audit" \
-                                or not client.looks_stale(exc.message):
-                            raise
-                        retried = True
-                        client.forget_run(cookie, upstream_model)
+                # 同非流式：run 一次性，别跨请求复用（会 409 资源已存在）。
+                gen, first = _with_run(
+                    cookie, upstream_model, body,
+                    lambda run: _open_stream_sync(
+                        cookie, run, payload, upstream_model,
+                        int(account.id or 0), started, stats))
                 break
             except client.UpstreamError as exc:
                 shared.release(account)
                 shared.note_failure(
                     db, account, kind=exc.kind, detail=exc.detail or exc.message,
                     status=exc.status, model=model, public_platform=PUBLIC,
-                    cool_seconds=_COOL.get(exc.kind, 0))
+                    cool_seconds=_COOL.get(exc.kind, 0),
+                    count_error=exc.kind != "conflict")
                 last_error = exc
                 exclude.add(account.id)
                 if exc.kind in _NO_ROTATE:

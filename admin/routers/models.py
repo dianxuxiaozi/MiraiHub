@@ -1502,11 +1502,20 @@ def _sync_one_platform(db: Session, bundle: dict, *,
                 #
                 # 规则：新值 > 0 → 照写；新值是「无倍率」(-1) 而旧值 > 0 →
                 # 保留旧值。想让某个模型真的变免费应当显式写 0。
+                #
+                # 2026-12-31 修正：原条件写成 `multiplier > 0`，把**上游主动
+                # 降价到 0** 也一起挡在门外了 —— 上游把 `x0.11` 改成 `x0.00`
+                # 时 multiplier 恰好等于 0，`> 0` 不成立、`旧值 <= 0` 也不成立，
+                # 整个分支被跳过，倍率永远停在旧价。表现就是「上游标了免费用量
+                # 却照旧扣积分」。这里必须区分两种 0/负：
+                #   0     = 上游明确免费，**必须照写**
+                #   -1    = 上游压根没给倍率，保留旧值（原注释要防的是这种）
+                # 所以判据是 `>= 0` 而不是 `> 0`。
                 # 只在**真的变了**的时候计数：之前这里是「只要行存在就 +1」，
                 # 于是「同步完成：~143 更新」点几次都是 143，用户以为每次都
                 # 有变化（2026-12-23 反馈）。现在逐字段比对，没变就不算更新。
                 changed = False
-                if multiplier > 0 or float(mc.credit_multiplier or 0) <= 0:
+                if multiplier >= 0 or float(mc.credit_multiplier or 0) <= 0:
                     if float(mc.credit_multiplier or 0) != float(multiplier):
                         mc.credit_multiplier = multiplier
                         changed = True

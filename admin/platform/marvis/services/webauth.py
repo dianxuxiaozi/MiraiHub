@@ -974,10 +974,23 @@ def _finish(auth_id: str, code: str) -> None:
         session = admin_db.SessionLocal()
         try:
             account, created = marvis_accounts.import_record(session, credential)
+            tools_probe = None
+            try:
+                from admin.platform.marvis import gateway as marvis_gateway
+                # 内存与库里两份标记一起清：新票据必须从干净状态开始，
+                # 紧跟着的 probe 会真打一发，真被拦会重新打标。
+                marvis_gateway.clear_tools_block_for_account(int(account.id or 0), session)
+            except Exception:  # noqa: BLE001
+                pass
             try:
                 marvis_accounts.sync_quota(session, account)
             except Exception:  # noqa: BLE001 - 读钱包失败不影响登录结果
                 logger.debug("扫码登录后额度同步失败", exc_info=True)
+            try:
+                from admin.platform.marvis.routers.accounts import probe_tools_capability
+                tools_probe = probe_tools_capability(session, account)
+            except Exception:  # noqa: BLE001
+                tools_probe = None
             view = marvis_accounts.public_view(
                 account, quota=marvis_accounts.snapshot_of(account))
         finally:
@@ -990,7 +1003,7 @@ def _finish(auth_id: str, code: str) -> None:
 
     with _lock:
         sess.update({"status": "done", "account": view, "error": "",
-                     "created": bool(created)})
+                     "created": bool(created), "tools_probe": tools_probe})
     logger.info("扫码授权完成 auth_id=%s type=%s openid=…%s",
                 auth_id, login_type, str(view.get("openid", ""))[-6:])
 
@@ -1189,6 +1202,7 @@ def _public(sess: dict) -> dict:
         "expires_in": max(0, int(sess.get("expires_at", 0) - time.time())),
         "poll_interval": sess.get("poll_interval") or POLL_INTERVAL_S,
         "shot_version": version,
+        "tools_probe": sess.get("tools_probe"),
         # 前端把它当 `<img src>` 用。**只在真的有图之后才给地址**（`v>=1`）：
         # 图还没好的时候给一个地址，`<img>` 拿到 404 就是一条裂图 —— 用户看到
         # 的就是「二维码显示不出来」。没有地址时前端显示「正在生成」占位。

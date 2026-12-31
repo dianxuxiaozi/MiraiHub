@@ -146,13 +146,23 @@ def device_headers(uid: str = "", phone: str = "", auth=None) -> dict:
     我们历史上把 qimei36 挂在**每一条**业务请求上。这是与客户端的一处已知差异，
     但改动它会改变上游风控看到的既有画像，所以做成开关而不是直接改：
 
-        ADMIN_WB_QIMEI_SCOPE=all    默认，保持现状（业务请求也带）
         ADMIN_WB_QIMEI_SCOPE=login  只在登录链带，业务请求不带（更贴客户端）
+        ADMIN_WB_QIMEI_SCOPE=all    业务请求也带（旧的错误画象，仅回滚用）
 
     登录链自己组装这个头（`wb_login._headers`），不经过本函数，所以这个开关
     不会影响登录。
+
+    ## 2026-12-31：默认值从 `all` 改成 `login`
+
+    原先默认 `all` 是「别改变上游既有画像」的保守选择，但它就是
+    `Session has been revoked` 的一条成因：业务请求把 qimei36 报上去，
+    上游拿它和签发 JWT 时的设备比对，对不上就撤整条会话。
+
+    改成默认 `login` 之后，**部署方不需要在 `.env` 里配任何东西**就能拿到
+    正确行为 —— 打包分发给别人的客户端（EXE / APK）不会因为漏了这行配置
+    而退回旧画象。要回滚才显式写 `all`。
     """
-    scope = (os.getenv("ADMIN_WB_QIMEI_SCOPE", "all") or "all").strip().lower()
+    scope = (os.getenv("ADMIN_WB_QIMEI_SCOPE", "login") or "login").strip().lower()
     if scope in ("login", "auth", "state"):
         return {}
     value = resolve(uid, phone, auth)

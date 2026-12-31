@@ -334,23 +334,30 @@ class AccountSession:
         `device-token.js` 的出站提供器按 origin 注入）。这里只在能拿到时才发：
         服务器上没有桌面端 SDK 时取不到，硬发一个空值或错误码反而更可疑。
         """
-        if any(key.lower() == "x-device-id-list" for key in headers):
-            return
-        try:
-            from admin.platform.workbuddy.core import qimei
+        if not any(key.lower() == "x-device-id-list" for key in headers):
+            try:
+                from admin.platform.workbuddy.core import qimei
 
-            headers.update(qimei.device_headers(
-                uid=self._uid(), auth=self._sess_auth()))
-        except Exception:          # 设备号出问题绝不能挡住业务请求
-            pass
+                headers.update(qimei.device_headers(
+                    uid=self._uid(), auth=self._sess_auth()))
+            except Exception:      # 设备号出问题绝不能挡住业务请求
+                pass
         if any(key.lower() == "x-device-token" for key in headers):
             return
-        if not qimei_device_token_enabled():
-            return
+        # 取值交给 `device_token_store`（默认按号目录 → 单文件 → 本机 SDK）。
+        #
+        # 原来的判据只有 `ADMIN_WB_DEVICE_TOKEN`，默认关 —— 理由是「本机 SDK 只
+        # 能给出**同一枚**机器令牌，多号共用等于自曝同机」。那个理由依然成立，
+        # 所以现在改成**按号供给**（参考实现 hub v2.9.1 的口径）：
+        #   * 配了 `ADMIN_WB_DEVICE_TOKEN_DIR` → 每个 uid 读自己的文件，缺号严格
+        #     不回退，绝不把别的号的令牌串过来；
+        #   * 配了 `ADMIN_WB_DEVICE_TOKEN_FILE` → 单文件（一号一机的部署）；
+        #   * 都没有且 `ADMIN_WB_DEVICE_TOKEN=1` → 才退回本机 SDK 那一枚。
+        # 令牌是热读的（5s 缓存），外部改写文件不必重启进程。
         try:
-            from admin.platform.workbuddy.core import turing_token
+            from admin.platform.workbuddy.core import device_token_store
 
-            device_token = turing_token.get_device_token()
+            device_token = device_token_store.token_for(self._uid())
             if device_token:
                 headers["X-Device-Token"] = device_token
         except Exception:          # 风控头取不到不影响业务

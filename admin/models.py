@@ -121,6 +121,18 @@ class Account(Base):
     #: 上游原文摘要（截断），申诉时需要把这段提供给上游
     ban_reason = Column(String(500), default="")
 
+    # ---- 上游「带 tools 拒绝」标记（2026-12-31）------------------------
+    #: 到期时间。非空且在将来 = 该账号一并发 `tools` 就被上游 4100406。
+    #:
+    #: 为什么要独立一列而不是复用 `ban_kind`：这个状态**只影响带工具的那条
+    #: 链路**，同一账号不带 `tools` 完全正常，用它把整号判封等于白扔一个号。
+    #: 而它又必须**落库**：原来只记在网关进程内存里，重启就丢，重启后的头几
+    #: 个带工具请求又会先撞一遍脏号；巡检脚本探出来的结果也没法接力。
+    tools_block_until = Column(DateTime, nullable=True)
+    #: 最近一次判定时间与上游业务码（4100406 = 非法请求族里的工具风控）
+    tools_block_at = Column(DateTime, nullable=True)
+    tools_block_code = Column(String(16), default="")
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 

@@ -155,6 +155,19 @@ const kvItems = computed<KvItem[]>(() => {
       copy: Boolean(row.deviceId),
     },
     {
+      label: t('page.accounts.kvLoginIp'),
+      value: row.loginIp
+        ? [
+            row.loginIp + (row.loginIpLocation ? '（' + row.loginIpLocation + '）' : ''),
+            [row.loginTerminal, row.loginMethod].filter(Boolean).join(' · '),
+            row.loginDeviceId ? t('page.accounts.loginDeviceIdTip', { id: row.loginDeviceId }) : '',
+            row.loginAuthAt ? t('page.accounts.loginAtTip', { time: fmtFullTime(row.loginAuthAt) }) : '',
+          ].filter(Boolean).join('  |  ')
+        : FMT_EMPTY,
+      mono: Boolean(row.loginIp),
+      copy: Boolean(row.loginIp),
+    },
+    {
       label: t('page.accounts.kvInvite'),
       value: row.inviteCode || FMT_EMPTY,
       mono: Boolean(row.inviteCode),

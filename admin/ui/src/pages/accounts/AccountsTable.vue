@@ -199,6 +199,49 @@ function renderDevice(row: TableRow): VNodeChild {
   )
 }
 
+const LOGIN_METHOD_LABELS: Record<string, string> = {
+  wechat: '微信',
+  phone: '手机号',
+  sms: '手机号',
+  qrcode: '扫码',
+}
+
+const LOGIN_TERMINAL_LABELS: Record<string, string> = {
+  desktop: '桌面端',
+  web: '网页端',
+  mobile: '移动端',
+}
+
+/** 登录 IP 列：显示凭证签发的出口 IP，tooltip 展示真实登录设备、方式和时间。 */
+function renderLoginIp(row: TableRow): VNodeChild {
+  const item = row as AccountRow
+  if (!item.loginIp) return h('span', { class: 'acc-faint' }, FMT_EMPTY)
+  const method = LOGIN_METHOD_LABELS[item.loginMethod] || item.loginMethod
+  const terminal = LOGIN_TERMINAL_LABELS[item.loginTerminal] || item.loginTerminal
+  const subParts = [item.loginIpLocation, terminal, method].filter(Boolean)
+  const lines = [
+    item.loginIp + (subParts.length ? '（' + subParts.join(' · ') + '）' : ''),
+  ]
+  if (item.loginDeviceId) lines.push(t('page.accounts.loginDeviceIdTip', { id: item.loginDeviceId }))
+  if (item.loginAuthAt) lines.push(t('page.accounts.loginAtTip', { time: fmtFullTime(item.loginAuthAt) }))
+  // 档案号与「设备号」列现在可能不同：列里显示的是 JWT 会话设备（生效值），
+  // 档案值是发起 auth/state 时用的身份，排查时两个都要能对上。
+  lines.push(t('page.accounts.loginProfileDeviceTip', { id: item.deviceProfileId || FMT_EMPTY }))
+  return h(
+    TitleTip,
+    { content: lines.join('\n') },
+    {
+      default: () =>
+        h('div', { class: 'acc-login-ip', style: 'display:flex;flex-direction:column;gap:2px;line-height:1.35' }, [
+          h('span', { class: 'mono' }, item.loginIp),
+          subParts.length
+            ? h('span', { class: 'acc-faint', style: 'font-size:12px' }, subParts.join(' · '))
+            : null,
+        ]),
+    },
+  )
+}
+
 function renderToday(row: TableRow): VNodeChild {
   const item = row as AccountRow
   const zero = item.todayCredits <= 0 && item.todayRequests <= 0
@@ -424,6 +467,15 @@ const columns = computed<TableColumn[]>(() => {
       mobile: 'meta',
       width: 150,
       render: renderDevice,
+    })
+  }
+  if (props.rows?.some((row) => Boolean(row.loginIp))) {
+    list.push({
+      key: 'loginIp',
+      title: t('page.accounts.colLoginIp'),
+      mobile: 'meta',
+      width: 156,
+      render: renderLoginIp,
     })
   }
   list.push(

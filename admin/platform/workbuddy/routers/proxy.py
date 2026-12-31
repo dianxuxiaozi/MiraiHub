@@ -1540,6 +1540,15 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
     """
     now = datetime.utcnow()
     status = status or upstream_errors.http_status(msg)
+    from admin.platform.workbuddy.core import session_guard
+
+    # 单会话账号模型：本机客户端后登录会替换 sessionState，网关这条链的下一次
+    # 请求就会被边缘（openresty）直接回 `401 Authorization Required`。
+    # 这不是号废了 —— 连可信探测都不必打（它同样会 401，白烧两次上游请求），
+    # 直接换分类，别把它数进 session_dead_fails。判据见 core/session_guard.py。
+    if kind == "session_dead" and session_guard.is_superseded(acc, status):
+        kind = "session_superseded"
+        msg = (session_guard.message(acc) or msg)[:255]
     if kind == "session_dead":
         from admin.networking.upstream_auth_guard import known_request_anomaly
         if known_request_anomaly(status, msg):
@@ -1698,6 +1707,46 @@ def _apply_account_policy(db: Session, acc: Account, kind: str, status: int,
         acc.breaker_fails = 0
         acc.last_err_at = now
         acc.last_err_msg = (msg or "account fault")[:255]
+        # 11140 连坐：一个号被限制只冷却它自己；但短窗口内**不同账号**接连被
+        # 限制，说明上游是按渠道/出口/批次收紧 —— 这时继续换号轮转等于把剩下
+        # 的号一个个送进去（参考实现 panel 的「就地停手 + 全池暂停」）。
+        if code == "11140":
+            try:
+                if POOL.restriction.note(acc.uid or ""):
+                    _logger.warning(
+                        "11140 连坐触发：%d 秒内多个账号被限制，全池暂停派发 %d 秒",
+                        POOL.restriction.window_seconds(),
+                        POOL.restriction.remaining())
+            except Exception:                                  # noqa: BLE001
+                pass
+    elif kind == "session_superseded":
+        # 单会话顶替：服务端会话被本机客户端的新登录替换掉了。
+        #
+        # 处置三原则（每一条都对着一次真实的误杀/误修）：
+        #   * **不禁用**：原逻辑把 401 数够 3 次就禁用，于是「客户端占用」被
+        #     误判成「号废了」，运维只能去重登；
+        #   * **不计数**：session_dead_fails / err_count 归零，这不是账号的错；
+        #   * **不自动重登**：单会话下重登就是抢会话 —— 会把客户端顶掉，然后
+        #     客户端再登回来又顶掉我们，两边无限互相踢，越修越频繁。
+        # 只给秒级冷却：客户端那边一刷新 / 一退出，下一次请求自然就过了。
+        #
+        # 不复用 `SOFT_RATE_SECONDS`（默认 600 秒）：那是给按分钟计量的限流码的，
+        # 而「客户端占用」往往一分钟内就解除 —— 沿用 600 秒等于号白停十分钟。
+        # `ADMIN_WB_SESSION_SUPERSEDED_COOL` 可调，夹在 5~1800 秒。
+        try:
+            wait = int(os.getenv("ADMIN_WB_SESSION_SUPERSEDED_COOL", "120") or 120)
+        except (TypeError, ValueError):
+            wait = 120
+        wait = max(5, min(1800, wait))
+        acc.cool_kind = "session_superseded"
+        acc.cool_until = now + timedelta(seconds=wait)
+        acc.session_dead_fails = 0
+        acc.err_count = 0
+        acc.last_err_at = now
+        acc.last_err_msg = (
+            f"登录态被本机客户端顶掉（单会话账号），非凭证失效，{wait} 秒后可重试："
+            f"{msg or ''}"
+        )[:255]
     elif kind == "session_dead":
         # 区分两种「登录态失效」，它们的确定性完全不同：
         #
@@ -2025,9 +2074,18 @@ def _trusted_auth_probe(acc: Account) -> tuple[str, str]:
             for error in errors
         ]
         if statuses and all(status in (401, 403) for status in statuses):
-            detail = "; ".join(str(error)[:180] for error in errors)
-            from admin.networking.upstream_auth_guard import observe
-            if observe(statuses[0], detail, getattr(acc, "uid", "")):
+            raw_detail = "; ".join(str(error)[:300] for error in errors)
+            try:
+                from admin.networking.upstream_auth_guard import with_auth_challenge
+                raw_detail = with_auth_challenge(
+                    getattr(getattr(errors[0], 'response', None), 'headers', None), raw_detail)
+            except Exception:
+                pass
+            detail = raw_detail[:400]
+            from admin.networking.upstream_auth_guard import observe, is_explicit_token_revoked
+            if is_explicit_token_revoked(detail):
+                result = ("dead", f"上游明确返回 token 失效/会话吊销（{detail[:150]}）")
+            elif observe(statuses[0], detail, getattr(acc, "uid", "")):
                 result = ("anomaly", "可信接口也出现共享上游认证异常")
             else:
                 result = ("dead", "余额与账号信息接口均明确返回 401/403")
@@ -2154,10 +2212,11 @@ def _account_session_safe(db: Session, acc: Account) -> backend.AccountSession |
 
 
 def _headers_for_attempt(sess, extra):
+    from admin.platform.workbuddy.core.device_id import strip_forbidden_headers
     prepared = getattr(sess, '_gateway_headers', None)
     if isinstance(prepared, dict):
-        return {**prepared, **extra}
-    return sess.get_headers(extra=extra)
+        return strip_forbidden_headers({**prepared, **extra})
+    return strip_forbidden_headers(sess.get_headers(extra=extra))
 
 
 async def _blocking_call(fn, *args, on_cancel=None, **kwargs):
@@ -2560,6 +2619,13 @@ def _select_account(db: Session, exclude_ids: set | None = None,
 
     模式只影响新会话；免费模型按在途数和最久未用均衡，不消耗临期积分。
     """
+    # 池级暂停：11140 连坐保护激活期间不派发任何号。
+    #
+    # 放在最前面（而不是逐条过滤掉候选）是有意的：这个窗口里**全池都不该出去**，
+    # 逐个判断只会让调用方以为「恰好没号」，把原因糊掉。返回 None 让上层按
+    # 「池被停住」给 503 + Retry-After。
+    if POOL.restriction.active():
+        return None
     now = datetime.utcnow()
     free_model = False
     if model and min_balance > 0:
@@ -2628,6 +2694,36 @@ def _select_account(db: Session, exclude_ids: set | None = None,
     if not rows:
         return None
 
+    # 单会话账号模型：uid 正在**本机客户端**登录态里 → 从候选里剔除。
+    #
+    # 对应参考实现 hub v2.9.5 的「active desktop client UID 跳过」。背景：
+    # WorkBuddy 一号一份 `sessionState`，客户端后登录会顶掉网关这条链，之后网关
+    # 每次请求都吃边缘的 `401 Authorization Required` —— 白烧一次上游、白走一次
+    # 换号，日志还把账算在这个号头上。剔掉是「别浪费」，不是「判死」：客户端一
+    # 退出登录，这个号下一次选号自然回归。
+    #
+    # **整池都在客户端手里时照常尝试**：宁可回一次真实的上游错误，也不能凭空
+    # 造出「没有可用账号」的硬停摆。
+    if os.getenv("ADMIN_WB_SKIP_ACTIVE_DESKTOP", "1").strip().lower() \
+            not in ("0", "off", "false", "no"):
+        try:
+            from admin.platform.workbuddy.core import session_guard
+
+            busy_uids = session_guard.active_desktop_uids()
+        except Exception:                                      # noqa: BLE001
+            busy_uids = set()
+        if busy_uids:
+            free_rows = [a for a in rows if (a.uid or "") not in busy_uids]
+            if free_rows:
+                if len(free_rows) != len(rows):
+                    _logger.info(
+                        "选号跳过本机客户端占用中的账号 %d 个（单会话，等客户端退出）",
+                        len(rows) - len(free_rows))
+                rows = free_rows
+            else:
+                _logger.warning(
+                    "全部候选都在本机客户端登录态里，照常尝试（可能收到 401 边缘页）")
+
     # 模型级冷却过滤（6004 / 11102）：只排除「该账号×该模型」，
     # 账号对其他模型仍然可用 —— 这正是模型级冷却独立存在的意义。
     if model:
@@ -2642,6 +2738,31 @@ def _select_account(db: Session, exclude_ids: set | None = None,
     rows = POOL.available(rows)
     if not rows:
         return None
+
+    # 慢速模式：把候选收敛到**一个**号（参考实现 hub v2.9.6 的 `slow_mode`）。
+    #
+    # 放在所有健康过滤之后是有意的：收敛得越晚，删掉的健康号越少；也只有这样
+    # 才符合「只在当前号限流/冷却/额度耗尽/401 时才顺延」的语义 —— 那些原因
+    # 都已经在上面几步被挡掉了，走到这里剩下的都是可以用的号。
+    # 并发上限不在这里管：`POOL.limit_for` 已经按 `ADMIN_WB_SLOW_CONCURRENCY` 压过。
+    try:
+        from admin.platform.workbuddy.core import slow_mode
+
+        if slow_mode.enabled() and rows:
+            sticky_uid = ""
+            if sticky_key:
+                try:
+                    sticky_uid = POOL.sticky.resolve(
+                        sticky_key, {str(a.uid or "") for a in rows}) or ""
+                except Exception:                              # noqa: BLE001
+                    sticky_uid = ""
+            kept = slow_mode.collapse(rows, sticky_uid=sticky_uid)
+            if len(kept) != len(rows):
+                _logger.info("慢速模式：候选 %d 个收敛到账号 %s",
+                             len(rows), getattr(kept[0], "id", "-"))
+            rows = kept
+    except Exception:                                          # noqa: BLE001
+        pass
 
     # 真实客户端 IP / realm 维度：本系统只保留 CN 域，require_realm 预留扩展位。
     if require_realm:
@@ -3353,6 +3474,14 @@ async def chat_completions(
                             last_err_msg = (f"出口 IP 被 WAF 拦截，"
                                             f"剩余 {POOL.waf.remaining()}s")
                             break
+                        # 11140 连坐：窗口内多个账号被风控 → 别再换号，
+                        # 继续轮转只会把剩下的号一个个送进去（panel 口径）。
+                        if POOL.restriction.active():
+                            last_err_kind = "restricted"
+                            last_err_msg = (
+                                "上游风控连坐（短窗口内多个账号被 11140 限制），"
+                                f"全池暂停派发，剩余 {POOL.restriction.remaining()}s")
+                            break
                         if not retry_budget.available():
                             break
                         acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
@@ -3927,10 +4056,16 @@ async def responses_proxy(
                 while retry_budget.available():
                     if POOL.waf.active():
                         break
+                    if POOL.restriction.active():
+                        last_err_kind = "restricted"
+                        last_err_msg = (
+                            "上游风控连坐，全池暂停派发，"
+                            f"剩余 {POOL.restriction.remaining()}s")
+                        break
                     if not retry_budget.available():
                         break
                     acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
-                                            model=m, sticky_key=sticky_key,
+                                                model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                     if not acc_i:
@@ -4061,6 +4196,14 @@ async def responses_proxy(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "server_error", "code": "service_unavailable"}})
+            if POOL.restriction.active():
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": str(max(3, POOL.restriction.remaining()))},
+                    content={"error": {
+                        "message": ("上游风控连坐：短窗口内多个账号被 11140 限制，"
+                                    f"已暂停全池派发，请 {POOL.restriction.remaining()}s 后重试"),
+                        "type": "server_error", "code": "account_restricted_hold"}})
             return JSONResponse(
                 status_code=503,
                 headers={"Retry-After": "3"},
@@ -4108,6 +4251,12 @@ async def responses_proxy(
                         if POOL.waf.active():
                             last_err_kind = "waf"
                             last_err_msg = f"出口 IP 被 WAF 拦截，剩余 {POOL.waf.remaining()}s"
+                            break
+                        if POOL.restriction.active():
+                            last_err_kind = "restricted"
+                            last_err_msg = (
+                                "上游风控连坐（短窗口内多个账号被 11140 限制），"
+                                f"全池暂停派发，剩余 {POOL.restriction.remaining()}s")
                             break
                         if not retry_budget.available():
                             break
@@ -4422,10 +4571,16 @@ async def anthropic_messages(
                 while retry_budget.available():
                     if POOL.waf.active():
                         break
+                    if POOL.restriction.active():
+                        last_err_kind = "restricted"
+                        last_err_msg = (
+                            "上游风控连坐，全池暂停派发，"
+                            f"剩余 {POOL.restriction.remaining()}s")
+                        break
                     if not retry_budget.available():
                         break
                     acc_i = await _select_account_with_wait(db2, exclude_ids=tried_ids, min_balance=1,
-                                            model=m, sticky_key=sticky_key,
+                                                model=m, sticky_key=sticky_key,
                                                 account_id=getattr(key, "account_id", None), key_id=key.id,
                                                 key=key)
                     if not acc_i:
@@ -4559,6 +4714,15 @@ async def anthropic_messages(
                 return JSONResponse(status_code=503, headers={"Retry-After": str(max(3, POOL.waf.remaining()))}, content={"type": "error", "error": {
                     "message": f"上游 WAF 拦截了网关出口 IP，已暂停轮转，请 {POOL.waf.remaining()}s 后重试",
                     "type": "overloaded_error"}})
+            if POOL.restriction.active():
+                return JSONResponse(
+                    status_code=503,
+                    headers={"Retry-After": str(max(3, POOL.restriction.remaining()))},
+                    content={"type": "error", "error": {
+                        "message": ("上游风控连坐：短窗口内多个账号被 11140 限制，"
+                                    f"已暂停全池派发，请 {POOL.restriction.remaining()}s 后重试"),
+                        "type": "overloaded_error",
+                        "code": "account_restricted_hold"}})
             return JSONResponse(
                 status_code=503,
                 headers={"Retry-After": "3"},
@@ -4606,6 +4770,12 @@ async def anthropic_messages(
                         if POOL.waf.active():
                             last_err_kind = "waf"
                             last_err_msg = f"出口 IP 被 WAF 拦截，剩余 {POOL.waf.remaining()}s"
+                            break
+                        if POOL.restriction.active():
+                            last_err_kind = "restricted"
+                            last_err_msg = (
+                                "上游风控连坐（短窗口内多个账号被 11140 限制），"
+                                f"全池暂停派发，剩余 {POOL.restriction.remaining()}s")
                             break
                         if not retry_budget.available():
                             break

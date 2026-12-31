@@ -26,6 +26,53 @@ def _body_lower(body: str | None) -> str:
     return re.sub(r"\s+", " ", str(body or "").lower()).strip()
 
 
+#: APISIX / openresty 把真正的拒绝原因放进 `WWW-Authenticate`，body 只是 HTML 壳：
+#:   Bearer realm="copilot", error="invalid_token",
+#:   error_description="Session has been revoked, please login again"
+#: 我们把它统一压平成前缀 `[www-authenticate: ...]` 附在文本前面传递，这里直接认。
+_REVOKED_AUTH_RE = re.compile(
+    r"session\s+has\s+been\s+revoked"
+    r"|refresh\s+token\s+revoked"
+    r"|refresh\s+token\s+failed[^\n]{0,160}invalid_grant"
+    r"|externalrevocation[\"'\s]*:[\"'\s]*true"
+    r"|\"error\"\s*:\s*\"invalid_token\""
+    r"|error=\"invalid_token\""
+    r"|error=\"invalid_token\""
+    r"|please\s+login\s+again",
+    re.I,
+)
+
+
+def auth_challenge(headers) -> str:
+    """取响应头里的 `WWW-Authenticate`（空白压平，限长 200）。取不到返回空串。"""
+    if not headers:
+        return ""
+    try:
+        value = headers.get("www-authenticate")
+    except Exception:
+        try:
+            value = headers.get("WWW-Authenticate")
+        except Exception:
+            return ""
+    return " ".join(str(value or "").split())[:200]
+
+
+def with_auth_challenge(headers, body: str | None) -> str:
+    """把 `WWW-Authenticate` 拼到正文前面（必须在前，调用方常截断前 200 字）。"""
+    challenge = auth_challenge(headers)
+    raw = str(body or "")
+    if not challenge:
+        return raw
+    if challenge.lower() in raw.lower():
+        return raw
+    return f"[www-authenticate: {challenge}] {raw}"
+
+
+def is_explicit_token_revoked(body: str | None) -> bool:
+    """上游**明确**说这枚 token / session 被吊销或无效（不是泛指网关 401 页）。"""
+    return bool(_REVOKED_AUTH_RE.search(str(body or "")))
+
+
 #: Markers of a gateway-level HTML denial page (APISIX / openresty / nginx).
 #: Such a page carries no business envelope, so it says nothing about one
 #: account's credential state.
@@ -48,8 +95,12 @@ def looks_like_gateway_html(body: str | None) -> bool:
     into "every account's session died" and disables the whole pool.
 
     Only "HTML markup + gateway marker" matches; a JSON 401 stays a real
-    session loss.
+    session loss.  A page carrying an explicit ``invalid_token`` / revoked
+    marker (in body or our ``[www-authenticate: ...]`` prefix) is also a real
+    session loss, not an anonymous proxy page.
     """
+    if is_explicit_token_revoked(body):
+        return False
     raw = str(body or "")
     text = _body_lower(raw)
     if not text:
@@ -82,6 +133,8 @@ def known_request_anomaly(status: int, body: str | None) -> bool:
     """
     if status not in (401, 403):
         return False
+    if is_explicit_token_revoked(body):
+        return False
     if looks_like_gateway_html(body):
         return True
     text = _body_lower(body)
@@ -104,6 +157,8 @@ def observe(status: int, body: str | None, uid: str | None = None) -> bool:
     inside the window are enough to stop account-level disabling.
     """
     if status not in (401, 403):
+        return False
+    if is_explicit_token_revoked(body):
         return False
     if known_request_anomaly(status, body):
         return True

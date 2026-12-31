@@ -303,6 +303,11 @@ def init_db() -> bool:
         _ensure_column("accounts", "ban_kind", "VARCHAR(32)", "DEFAULT ''")
         _ensure_column("accounts", "ban_at", "DATETIME", "NULL")
         _ensure_column("accounts", "ban_reason", "VARCHAR(500)", "DEFAULT ''")
+        # 2026-12-31：Marvis「带 tools 被 4100406」标记。只影响带工具链路，
+        # 与 ban_* 分开存（见 models.Account.tools_block_until 的注释）。
+        _ensure_column("accounts", "tools_block_until", "DATETIME", "NULL")
+        _ensure_column("accounts", "tools_block_at", "DATETIME", "NULL")
+        _ensure_column("accounts", "tools_block_code", "VARCHAR(16)", "DEFAULT ''")
         # 账号标签（企业版 / 个人版等）。漏了这行 = 所有读 accounts 的接口 500。
         # 用 VARCHAR 而不是 TEXT：老 MySQL 不接受 TEXT DEFAULT。
         _ensure_column("accounts", "tags", "VARCHAR(255)", "DEFAULT ''")

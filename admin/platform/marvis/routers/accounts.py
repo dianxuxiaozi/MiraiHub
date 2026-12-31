@@ -181,6 +181,87 @@ def test_account(acc_id: int, _: bool = Depends(require_admin),
     return result
 
 
+def probe_tools_capability(db: Session, account: Account) -> dict:
+    """用最小 `foo` 工具真打一发，判断该账号当前是否被上游「带 tools 4100406」风控。
+
+    探测结果**同时落库**（脏 → `tools_block_until`，干净 → 清空）：控制台点一次
+    「测试」就能把账号从/回可用池，网关选号与巡检脚本读到的是同一份事实。
+    """
+    from admin.platform.marvis import gateway as marvis_gateway
+
+    try:
+        data = marvis_accounts.ensure_token(db, account)
+        client.chat_completions(
+            data, marvis_accounts.realm_of(account),
+            {"model": "deepseek-v4.1-flash-external",
+             "messages": [{"role": "user", "content": "hi"}],
+             "tools": [{"type": "function", "function": {
+                 "name": "foo", "description": "Test tool",
+                 "parameters": {"type": "object", "properties": {
+                     "city": {"type": "string"}}}}}],
+             "max_tokens": 4, "stream": False},
+            account_id=int(account.id or 0))
+        marvis_gateway.clear_tools_block_for_account(int(account.id or 0), db)
+        return {"tools_ok": True, "code": None, "detail": ""}
+    except client.UpstreamError as exc:
+        raw = str(exc.detail or exc.message or "")
+        import re as _re
+        m = _re.search(r'"code"\s*:\s*(\d+)', raw)
+        code = int(m.group(1)) if m else (exc.status or 0)
+        if code == 4100406:
+            marvis_gateway._mark_tools_blocked(db, int(account.id or 0), code=str(code))
+        return {"tools_ok": False, "code": code, "detail": raw[:200]}
+
+
+@router.get("/accounts/{acc_id}/tools-status")
+def tools_status(acc_id: int, _: bool = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    """探测指定账号的「带 tools 是否被 4100406」状态。"""
+    account = db.get(Account, acc_id)
+    if account is None or account.platform != endpoints.PLATFORM:
+        raise HTTPException(404, detail="账号不存在")
+    from admin.platform.marvis import gateway as marvis_gateway
+    res = probe_tools_capability(db, account)
+    res["account_id"] = acc_id
+    res["in_cooldown_table"] = acc_id in marvis_gateway._tools_blocked_accounts(db)
+    return res
+
+
+@router.post("/accounts/{acc_id}/rebind-tools")
+def rebind_tools(acc_id: int, _: bool = Depends(require_admin),
+                 db: Session = Depends(get_db)):
+    """「脏号救活」：为指定账号分配一台**全新设备 guid**，发起重新扫码授权。
+
+    ## 为什么这样能洗白
+
+    实测（2026-12-30，直连上游交叉对照）：
+      · 带 `tools` 报 4100406 是**挂在当前登录票据（`mv_...` + 绑定 guid）**上的标记；
+      · 刷新 token（`marvis_refresh_token`）只延有效期、**不换 `access_token` 票面**，洗不掉；
+      · 单改请求头里的 guid（不换 token）会被上游判 `4100403 登录态过期`；
+      · 必须走 `marvis_oauth` 用一次性授权码 + **新 guid** 重新签发一张新票据，
+        上游才会产出绑定新设备、不带旧风控记录的登录态。
+      · `import_record` 按 `openid` 幂等覆盖回**原账号行**（账号 ID 不变），并自动清空
+        所有冷却/降级/熔断标记；入库成功后 `auth_poll` 会自动做带 tools 复测并返回 `tools_revived`。
+
+    返回 `auth_id`：前端拿到后照常调 `/api/marvis/auth/qr.png?auth_id=...` 和
+    `/api/marvis/auth/poll?auth_id=...` 即可（或复用普通授权弹窗组件传入 `auth_id`）。
+    """
+    account = db.get(Account, acc_id)
+    if account is None or account.platform != endpoints.PLATFORM:
+        raise HTTPException(404, detail="账号不存在")
+    cred = marvis_accounts.credentials_of(account)
+    raw_lt = str(cred.get("login_type") or "QC").upper()
+    kind = "WX" if raw_lt in ("WX", "2") else "QC"
+    before = probe_tools_capability(db, account)
+    new_guid = str(uuid.uuid4())
+    from admin.platform.marvis.services import webauth
+    res = webauth.begin(kind, new_guid)
+    res["target_account_id"] = int(acc_id)
+    res["expected_openid_tail"] = str(account.uid or "")[-6:]
+    res["before"] = before
+    return res
+
+
 @router.patch("/accounts/{acc_id}")
 def patch_account(acc_id: int, body: AccountPatch,
                   _: bool = Depends(require_admin),
@@ -657,13 +738,22 @@ def auth_submit(body: AuthSubmitIn, _: bool = Depends(require_admin),
     except Exception:  # noqa: BLE001
         logger.debug("登录后额度同步失败", exc_info=True)
     view = marvis_accounts.public_view(account)
+    try:
+        from admin.platform.marvis import gateway as marvis_gateway
+        # 新票据 = 新票据指纹，旧风控标记必须连同库里的那一份一起清掉；
+        # 下面的 probe_tools_capability 会真打一发复核，被拦会重新打标。
+        marvis_gateway.clear_tools_block_for_account(int(account.id or 0), db)
+    except Exception:  # noqa: BLE001
+        pass
+    tools_probe = probe_tools_capability(db, account)
     # **记下这次真正兑换成功的 code**：前端有 focus / paste / 点按钮三个入口，
     # 同一串 code 有可能被提交两次（第二次上游必然回 -107）。记下来之后，
     # 上面那条幂等判断就能把第二次直接返回上次结果，而不是报一个会吓到用户的
     # 「授权码已过期」。只有真兑换成功才写，抢救分支绝不写。
     session.update({"status": "done", "account": view, "error": "",
-                    "last_code": code})
-    return {"ok": True, "created": created, "account": view}
+                    "last_code": code, "tools_probe": tools_probe})
+    return {"ok": True, "created": created, "account": view,
+            "tools_probe": tools_probe}
 
 
 @router.get("/auth/poll")
@@ -692,6 +782,7 @@ def auth_poll(auth_id: str = "", _: bool = Depends(require_admin),
             "status": session.get("status") or "pending",
             "login_type": session.get("login_type"),
             "account": session.get("account"),
+            "tools_probe": session.get("tools_probe"),
             "error": session.get("error") or ""}
 
 

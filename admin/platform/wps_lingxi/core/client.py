@@ -50,6 +50,19 @@ _QUOTA_MARKERS = ("insufficient", "余额不足", "积分不足", "智点不足"
 _STALE_MARKERS = ("sqlnorows", "no rows", "session not found")
 _STALE_CN = ("会话不存在", "数据不存在")
 
+#: **run 冲突**的字眼（2026-12-31 真号真上游实测，见 `take_run`）。
+#:
+#: 上游把 `credits/runs` 领到的 run 当成**一次任务**：一个 run 上跑完一轮
+#: 生成之后，再往里发 `agent-runtime/chat/completions` 就回
+#:
+#:     409 {"code":"ResourceConflict","message":"资源已存在"}
+#:
+#: 恢复办法只有一个 —— **换一个 run**（同一个 session 里新建即可），
+#: 与账号、Cookie、模型都无关。旧实现把 run 缓存 1 小时跨请求复用，
+#: 于是同号同模型的第二个请求必撞 409，还被 `classify()` 判成 `fatal`
+#: 直接透给客户端（线上日志 2026-12-31 07:52 / 12-01 09:53 / 11-19 16:47 都是它）。
+_CONFLICT_MARKERS = ("resourceconflict", "资源已存在", "already exists")
+
 #: **单号无对话权限**的字眼（2026-11-18 实测 acc=199 涤尘）。
 #:
 #: 判定依据（逐层打上游得到的）：同一份 Cookie 下
@@ -105,6 +118,11 @@ def classify(status: int, body: str = "") -> str:
                 return "permission"
             return "fatal"
         return "auth"
+    if status == 409:
+        # 资源冲突 = 「这个 run 已经跑过一轮了」。**不是号的问题**：
+        # 换新 run 就好，所以单列一类，让 gateway 走「重建 run 再试一次」
+        # 而不是按 fatal 直接中断（旧行为，409 原样透给客户端）。
+        return "conflict"
     if status == 429:
         return "rate"
     if status >= 500:
@@ -123,6 +141,13 @@ def looks_stale(message: str) -> bool:
     if any(marker in low for marker in _STALE_MARKERS):
         return True
     return any(marker in text for marker in _STALE_CN)
+
+
+def is_conflict(message: str) -> bool:
+    """上游报「资源已存在」—— 这个 run 已经跑过一轮，换 run 即可。"""
+    text = str(message or "")
+    low = text.lower()
+    return any(marker in low for marker in _CONFLICT_MARKERS)
 
 
 def is_audit(message: str) -> bool:
@@ -802,7 +827,14 @@ def ensure_session(cookie: str, base: str, *, client_type: str = '',
     return session_id
 
 
-#: 进程内 run 缓存：key = identity|model|client_type|session_mode
+#: 进程内 run 交接位：key = identity|model|client_type|session_mode
+#:
+#: **一次性的**：上游的 run 粒度是「一次任务」，一轮生成跑完就封了
+#: （见 `_CONFLICT_MARKERS`）。`take_run()` 取走就从这里删掉。
+#:
+#: ⚠️ `take_run()` **不会**把自己新建的 run 写回来 —— 写回来就等于
+#: 「同号同模型的第二个请求复用上一个 run」，那正是 409 资源已存在的来源。
+#: 这个字典只承接外部显式放进来的一次性交接（`forget_run()` 也清它）。
 _RUNS: dict[str, dict] = {}
 _RUNS_LOCK = threading.Lock()
 
@@ -826,18 +858,32 @@ def forget_run(cookie: str, model: str, client_type: str = '',
             _SESSIONS.pop(_session_key(cookie, client_type, session_mode), None)
 
 
-def ensure_run(cookie: str, model: str, *, messages: list | None = None,
-               client_type: str = '', session_mode: str = '',
-               current_mode: str = 'agent') -> dict:
-    """拿一个可用的 run：命中缓存且未过期就用，否则在**同一个会话**里新建。
+def take_run(cookie: str, model: str, *, messages: list | None = None,
+             client_type: str = '', session_mode: str = '',
+             current_mode: str = 'agent') -> dict:
+    """领一个**独占**的 run：取走即从缓存删掉，一次生成用完就作废。
 
-    `at` 只在创建时写，**不滑动续期** —— 一个 run 最多活 1 小时，
-    之后必然重建（上游按 run 计费，复用太久反而会在上游侧过期）。
-    会话另算：它活 24 小时，换会话时会删掉旧的，历史里不会越堆越多。
+    ## 为什么不能复用（2026-12-31 真号真上游实测）
+
+    探针 `.tmp/wps409_probe*.py` 打出来的三组对照：
+
+        T1  新 run → 一轮生成**跑完** → 同 run 再发 chat/completions
+            → 409 {"code":"ResourceConflict","message":"资源已存在"}
+        T2  新 run → 生成中途断开（没跑完）→ 同 run 再发 → 200
+        C   同 session 里换一个新 run → 200
+
+    所以 run 的粒度是「一次任务」，不是「一条连接」：一轮生成结束，这个 run
+    就封了。旧实现按「账号 × 模型」缓存 1 小时跨请求复用，于是同号同模型的
+    **第二个**请求必撞 409 —— 客户端看到的就是「ResourceConflict 资源已存在」。
+
+    ## 会话仍然复用
+
+    一个 session 里连开多个 run 上游接受（T1/T2/C 都在同一个 session 里），
+    所以按账号缓存 24 小时的那个会话照旧用，历史里不会多出一堆空「新任务」。
     """
     key = _run_key(cookie, model, client_type, session_mode)
     with _RUNS_LOCK:
-        cached = _RUNS.get(key)
+        cached = _RUNS.pop(key, None)   # 取走即作废：一个 run 只服务一轮生成
     if cached and (time.time() - float(cached.get('at') or 0)) < endpoints.RUN_TTL:
         return cached
 
@@ -853,17 +899,20 @@ def ensure_run(cookie: str, model: str, *, messages: list | None = None,
                 raise
             last_error = exc
             continue
-        with _RUNS_LOCK:
-            _RUNS[key] = run
-            if len(_RUNS) > 64:
-                now = time.time()
-                for stale in [k for k, v in _RUNS.items()
-                              if now - float(v.get('at') or 0) >= endpoints.RUN_TTL]:
-                    _RUNS.pop(stale, None)
+        # 建好的 run **不入缓存**：它已经交给这次请求了，下一次请求必须领新的。
+        # 会话（`_SESSIONS`）仍然缓存，见上面的说明。
         return run
     if last_error is not None:
         raise last_error
     raise UpstreamError('灵犀没有可用的对话域', status=502, kind='upstream')
+
+
+def ensure_run(cookie: str, model: str, *, messages: list | None = None,
+               client_type: str = '', session_mode: str = '',
+               current_mode: str = 'agent') -> dict:
+    """旧名字，语义已经是 `take_run()`（run 一次性）。留给老调用点。"""
+    return take_run(cookie, model, messages=messages, client_type=client_type,
+                    session_mode=session_mode, current_mode=current_mode)
 
 
 def chat_stream(cookie: str, run: dict, body: dict, *, model: str,

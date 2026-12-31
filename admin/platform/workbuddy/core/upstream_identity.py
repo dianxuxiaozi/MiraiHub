@@ -42,6 +42,8 @@
 """
 from __future__ import annotations
 
+import base64
+import json
 import os
 import time
 import uuid
@@ -149,20 +151,63 @@ def identity_headers(purpose: str = DEFAULT_PURPOSE) -> dict:
         base = cprofile.risk_headers()
     except Exception:  # 档案异常绝不能挡住转发
         base = {}
+    desktop_version = str(base.get("X-IDE-Version") or cprofile.DEFAULTS["desktop_version"])
     headers = {
         "X-IDE-Name": str(base.get("X-IDE-Name") or "WorkBuddy"),
         "X-IDE-Type": str(base.get("X-IDE-Type") or "WorkBuddy"),
-        "X-IDE-Version": str(base.get("X-IDE-Version") or cprofile.DEFAULTS["desktop_version"]),
+        "X-IDE-Version": desktop_version,
         # X-Product 是部署形态（SaaS），不是产品名 —— 档案里已按官方口径取值。
         "X-Product": str(base.get("X-Product") or cprofile.DEFAULTS["product"]),
-        # 官方每个模型请求都带；缺失就是一个官方不会产生的头组合。
-        "X-Private-Data": "true",
+        # 2026-12-25 CN 5.13.2 真机：个人国内号模型优化开启，发 "false"（企业版才发 true）。
+        "X-Private-Data": "false",
         "X-Agent-Intent": DEFAULT_INTENT,
         "X-Agent-Runtime": DEFAULT_RUNTIME,
+        # 5.13.2 ModelProvider 无条件写入的身份 / SDK 指纹头
+        "X-Agent-Core": "agent-cli",
+        "X-Agent-Type": "main",
+        "X-Feature-Module": "local-task" if (not purpose or purpose == DEFAULT_PURPOSE) else "",
+        "X-Client-Version": desktop_version,
+        "X-Client-Platform": "windows",
+        "X-Client-Product": "WorkBuddy",
+        "X-Stainless-Lang": "js",
+        "X-Stainless-Package-Version": "7.39.0",
+        "X-Stainless-OS": "Windows",
+        "X-Stainless-Arch": "x64",
+        "X-Stainless-Runtime": "node",
+        "X-Stainless-Runtime-Version": "v22.21.1",
+        "X-Stainless-Retry-Count": "0",
     }
     if purpose:
         headers["X-Agent-Purpose"] = purpose
     return headers
+
+
+def auth_identity_headers(uid: str = "", enterprise_id: str = "",
+                          private_data: bool | None = None) -> dict:
+    """5.13.2 chat 的 `X-Auth-Method` / `X-Userinfo`（个人号也发）。
+
+    真机（2026-12-25）：即使 JWT 里 `token_source=enterprise_switch`，出站
+    `X-Auth-Method` 与 `X-Userinfo.token_source` 恒为 `"bearer"`。
+    `X-Private-Data` 若显式传 `private_data=True`（企业/国际版）则为 `"true"`。
+    """
+    if not enabled():
+        return {}
+    uid = str(uid or "").strip()
+    if not uid:
+        return {}
+    enterprise_id = str(enterprise_id or "").strip()
+    payload: dict = {"uin": uid}
+    if enterprise_id and enterprise_id.lower() not in ("personal", "none"):
+        payload["owner_uin"] = enterprise_id
+    payload["token_source"] = "bearer"
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    h = {
+        "X-Auth-Method": "bearer",
+        "X-Userinfo": base64.b64encode(raw).decode("ascii"),
+    }
+    if private_data is not None:
+        h["X-Private-Data"] = "true" if private_data else "false"
+    return h
 
 
 def account_headers(uid: str = "", enterprise_id: str = "") -> dict:
@@ -243,17 +288,27 @@ def trace_headers(conversation_id: str = "", turn_id: str = "") -> dict:
     if not enabled():
         return {}
     attempt = new_id()
-    message = turn_id or attempt
-    conversation = conversation_id or message
+    # X-Request-ID 与 X-Conversation-Message-ID 是同一个**消息级** id（每次请求新生成）；
+    # X-Conversation-Request-ID 是用量去重键，必须每次上游调用新值（绝不绑死 turn_id，
+    # 否则换号/重试会被上游折叠少记账）；X-Root-Request-ID 用根级 turn_id 做会话分层。
+    message_id = attempt
+    conv_req_id = attempt
+    conversation = conversation_id or str(uuid.UUID(new_id()))
+    root_id = turn_id or conv_req_id
     trace_id = os.urandom(16).hex()
     span_id = os.urandom(8).hex()
     parent_id = os.urandom(8).hex()
+    baggage = (
+        f"buddyId=,buddyName=,workbuddy.prompt_request_id={trace_id}"
+        f",workbuddy.client_send_time={int(time.time() * 1000)}"
+        f",codebuddy.session_id={conversation},workbuddy.client_platform=pc"
+        f",codebuddy.conversation_request_id={conv_req_id},x-agent-intent={DEFAULT_INTENT}"
+    )
     return {
-        "X-Request-ID": attempt,
-        # 上游用量表的 requestId 取这一个；缺它就回退成 crb- 前缀的自造值。
-        "X-Conversation-Request-ID": attempt,
-        "X-Conversation-Message-ID": message,
-        "X-Root-Request-ID": message,
+        "X-Request-ID": message_id,
+        "X-Conversation-Message-ID": message_id,
+        "X-Conversation-Request-ID": conv_req_id,
+        "X-Root-Request-ID": root_id,
         "X-Conversation-ID": conversation,
         # —— 分布式追踪（官方 applyTraceHeaders 同款）——
         "traceparent": f"00-{trace_id}-{span_id}-01",
@@ -263,8 +318,8 @@ def trace_headers(conversation_id: str = "", turn_id: str = "") -> dict:
         "X-B3-ParentSpanId": parent_id,
         "X-B3-Sampled": "1",
         "X-Trace-ID": trace_id,
-        # 本地 app-server 连接 id：官方按连接给，我们按会话给（同一轮尝试内稳定）。
-        "acp-connection-id": conversation,
+        "baggage": baggage,
+        # 5.13.x 已移除 acp-connection-id（仅旧版/Linux 客户端发），不再注入。
     }
 
 

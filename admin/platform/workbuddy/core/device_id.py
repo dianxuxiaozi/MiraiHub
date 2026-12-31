@@ -61,7 +61,9 @@ WorkBuddy 5.13.2 的链路里**没有** umid：`app.asar` 全文只有 Windows �
 """
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 import os
 import re
 import secrets
@@ -275,8 +277,50 @@ def from_env() -> str:
     return value if _OVERRIDE_RE.match(value) else ""
 
 
+def device_id_from_token(auth) -> str:
+    """从 `accessToken` 的 JWT 里取上游真正认可的设备号（`device_id` claim）。
+
+    ## 为什么它必须排在最前
+
+    签发 JWT 的那一刻，上游就把这次会话绑在了这个 `device_id` 上。之后任何
+    请求只要自报**另一个**设备号，上游就判定「这份凭证在别的机器上被使用」，
+    直接 `Session has been revoked` —— 连 `sessions/report` / `heartbeat`
+    这两条本来用于「证明设备在线」的路径也不例外。
+
+    ## 实测（2026-12-31）
+
+    登录后 34 秒内唯一发出的出站请求就是 `POST /v2/plugin/auth/sessions/report`，
+    它带的是档案里生成的那枚 GUID，而 JWT 的 `device_id` 是另一个值，一发即撤。
+    也就是说：`report` 原本想证明「这台设备在线」，实际操作是
+    「用 A 设备登录、拿 B 设备报到」。
+
+    档案里的 `deviceId` 仍然保留 —— 登录链发起 `auth/state` 时还没有 JWT，
+    那条路径只能靠档案。登录完成之后，JWT 是唯一权威。
+    """
+    target = _auth_of(auth)
+    if not target:
+        return ""
+    token = target.get("accessToken") or target.get("access_token") or ""
+    if not isinstance(token, str) or token.count(".") != 2:
+        return ""
+    try:
+        segment = token.split(".")[1]
+        segment += "=" * (-len(segment) % 4)
+        claims = json.loads(base64.urlsafe_b64decode(segment))
+    except Exception:                                          # noqa: BLE001
+        return ""
+    if not isinstance(claims, dict):
+        return ""
+    value = str(claims.get("device_id") or "").strip().lower()
+    return value if is_valid(value) else ""
+
+
 def resolve(uid: str = "", auth=None) -> str:
-    """生效的设备 ID：凭证档案 > 平铺 deviceId > 环境变量 > 空。
+    """生效的设备 ID：**JWT claim > 凭证档案 > 环境变量 > 空**。
+
+    第一优先级是 `accessToken` 里的 `device_id`：上游按它认设备，档案里另造
+    一个只会自揭「我不在签发会话的那台机器上」（见 `device_id_from_token`）。
+    只有还没登录、手里没有 JWT（例如发起 `auth/state`）时，才回落到档案。
 
     **不再按 uid 派生**。派生出来的值虽然一号一串，但它是「算出来的」而不是
     「生成后绑定的」：换命名空间、换实现就会整池漂移，且一旦算法外泄整池可被
@@ -284,6 +328,9 @@ def resolve(uid: str = "", auth=None) -> str:
     """
     if not enabled():
         return ""
+    from_token = device_id_from_token(auth)
+    if from_token:
+        return from_token
     prof = profile_of(auth)
     if prof.get("deviceId"):
         return str(prof["deviceId"])
@@ -335,6 +382,44 @@ def path_applies(url: str) -> bool:
     except Exception:                                          # noqa: BLE001
         path = str(url or "").split("?")[0]
     return any(p.search(path) for p in DEVICE_PATHS)
+
+
+#: 只准出现在 DEVICE_PATHS 的设备身份头；出现在聊天等业务请求会触发上游撤会话。
+CHAT_FORBIDDEN_DEVICE_HEADERS = frozenset({
+    "x-device-id", "x-channel-device-id", "x-device-name",
+    # 2026-12-31 追加（实测：一个请求打完就死）。
+    #
+    # 上面三条是「登录时这台设备叫什么」，下面三条是「这台设备的风控指纹」。
+    # 两类都得剥：聊天请求把它们报上去，上游会拿去和签发 JWT 时的设备比对，
+    # 只要不是同一台就 `Session has been revoked` 连 refreshToken 一起撤。
+    #
+    # 号池拿到的是浏览器登录的凭证（device_id 由浏览器生成），而
+    # `ADMIN_WB_DEVICE_TOKEN=1` 给的是**本机 SDK** 那一枚 —— 两边必然对不上，
+    # 这就是「一发就死」的直接成因。关掉供给之外，这里再兜一层：
+    # 哪怕将来谁又把供给打开，业务请求也不会再把不匹配的指纹发出去。
+    #
+    # 设备在线证明交给 `sessions/report` + `heartbeat`（见 session_presence），
+    # 那条路径自己组头，不经过本剥离函数，所以不受影响。
+    "x-device-id-list", "x-custom-channel-id", "x-device-token",
+})
+
+
+def strip_forbidden_headers(headers: dict) -> dict:
+    """从业务（聊天等）请求头中剥离全部设备身份 / 风控指纹头。
+
+    实测 2026-12-31：同一份健康凭证，不带这三件套连打+并发+破甲提示词全部 200；
+    只要在 /v2/chat/completions 带上它们，第一发上游立即返回 401
+    `Session has been revoked` 并吊销整条 Keycloak 会话（含 refreshToken）。
+    官方 `device-report` 出站头提供器也只把这三件套注入 `DEVICE_PATHS` 三条路径。
+
+    同日追加：`X-Device-Id-List` / `X-Custom-Channel-Id` / `X-Device-Token`
+    同样是设备自报，业务请求一并剥离。此时「这台设备活着」由上层的
+    `sessions/report` 与 `heartbeat` 证明，而不是靠每条聊天请求顺带声明。
+    """
+    if not isinstance(headers, dict):
+        return headers
+    return {k: v for k, v in headers.items()
+            if str(k).lower() not in CHAT_FORBIDDEN_DEVICE_HEADERS}
 
 
 def mask(value) -> str:

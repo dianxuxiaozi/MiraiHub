@@ -154,7 +154,16 @@ def platform_icon(platform_id: str):
             return FileResponse(
                 str(candidate),
                 media_type=_icon_media_type(candidate),
-                headers={"Cache-Control": "public, max-age=86400"})
+                # **必须回源校验，不能长缓存**（2026-12-30 踩过）。
+                #
+                # 原来是 `max-age=86400`：插件换掉 `icon.png` 后，浏览器整整一天
+                # 都不会再问服务端一次，控制台里永远是上一张图 —— 而接口其实
+                # 已经在返回新文件，排查时看后端怎么都对，问题只在前端缓存。
+                #
+                # 图标本来就会变（改设计 / 换插件版本 / 先放占位再换正式图），
+                # 所以改成「每次都校验」：`FileResponse` 自带 ETag + Last-Modified，
+                # 没变时是一条 304，成本可忽略；变了立刻生效。
+                headers={"Cache-Control": "public, max-age=0, must-revalidate"})
     raise HTTPException(404, detail="该平台没有 icon.png")
 
 

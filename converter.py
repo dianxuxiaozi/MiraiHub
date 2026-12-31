@@ -427,39 +427,64 @@ class CredentialManager:
         """
         s = self._session()
         auth = self._validate_auth(s)
-        headers = self._build_headers_from(auth, s.get("account") or {})
-        headers["X-Refresh-Token"] = auth.get("refreshToken", "")
-        headers["X-Auth-Refresh-Source"] = "plugin"
-        # 设备风控 token：客户端 `device-token.js` 把 `/auth/token/refresh$`
-        # 归到 `token-refresh` 场景（3s 预算、超时也要发 `X-Device-Token-Error`），
-        # 也就是**刷新这一步本身是被风控评分覆盖的**。取不到就照常发（客户端在
-        # 完全拿不到 token 时也会省略这个头），绝不因为取不到 token 就失败。
-        #
-        # 默认**不发**：Turing token 是本机 SDK 按机器签发的，服务端只有一枚，
-        # 全池共用等于把「这些号在同一台机器」写在脸上。要开必须确保一台机器
-        # 只跑一个号（`ADMIN_WB_DEVICE_TOKEN=1` 显式打开）。
+        acct = s.get("account") or {}
+        # 对齐 2026-12-25 CN 5.13.2 真机 refresh 黄金头集（RPC 族）：
+        # 带 X-Product: SaaS / X-Client-* / X-Request-ID，无 Origin/Referer/X-Requested-With，
+        # 业务请求才用的 X-Device-Id-List 不带；X-Device-Token 由风控提供器单独注入。
+        desktop_ver = self._desktop_version()
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/plain, */*",
+            "Authorization": f"Bearer {auth.get('accessToken', '')}",
+            "X-Refresh-Token": auth.get("refreshToken", ""),
+            "X-Auth-Refresh-Source": "plugin",
+            "X-User-Id": str(acct.get("uid") or ""),
+            "X-Domain": self._cn_domain(auth),
+            "X-Product": "SaaS",
+            "X-Request-ID": os.urandom(16).hex(),
+            "X-Client-Version": desktop_ver,
+            "X-Client-Platform": "windows",
+            "X-Client-Product": "WorkBuddy",
+            "User-Agent": client_user_agent(),
+        }
+        enterprise = normalize_enterprise_id(acct.get("enterpriseId")
+                                             or acct.get("enterprise_id") or "")
+        if enterprise:
+            headers["X-Enterprise-Id"] = enterprise
+            headers["X-Tenant-Id"] = enterprise
         try:
-            from admin.platform.workbuddy.core.backend import (
-                qimei_device_token_enabled,
-            )
-
-            if qimei_device_token_enabled():
-                from admin.platform.workbuddy.core import turing_token
-
-                device_token = turing_token.get_device_token()
-                if device_token:
-                    headers["X-Device-Token"] = device_token
+            from admin.platform.workbuddy.core import device_token_store
+            device_token = device_token_store.token_for(str(acct.get("uid") or ""))
+            if device_token:
+                headers["X-Device-Token"] = device_token
         except Exception:  # noqa: BLE001 - 风控头拿不到不影响刷新
             pass
         url = f"{BACKEND}/v2/plugin/auth/token/refresh"
         try:
             with httpx.Client(timeout=15, limits=_HTTP_LIMITS) as c:
                 r = c.post(url, headers=headers, json={})
-            data = r.json()
         except Exception as e:
             raise RuntimeError(f"刷新 token 网络失败：{e}")
-        if data.get("code") != 0 or not data.get("data"):
-            raise RuntimeError(f"刷新 token 失败：{data.get('msg', data)}")
+        raw_text = r.text or ""
+        try:
+            data = r.json()
+        except Exception:
+            # 非 JSON（典型：APISIX 401 HTML）。必须把 HTTP 状态和 WWW-Authenticate
+            # 原样带出去，否则上游抛的是 `Expecting value` 之类解析错，上游分类器
+            # 只能拿到「刷新 token 网络失败：Expecting value」，判不出死活。
+            try:
+                from admin.upstream_auth_guard import with_auth_challenge
+                detail = with_auth_challenge(r.headers, raw_text)
+            except Exception:
+                detail = raw_text
+            raise RuntimeError(
+                f"刷新 token 失败：HTTP {r.status_code} / {detail[:400]}") from None
+        if not isinstance(data, dict) or data.get("code") != 0 or not data.get("data"):
+            if isinstance(data, dict):
+                msg = data.get('msg') or data.get('message') or str(data)
+            else:
+                msg = str(data)
+            raise RuntimeError(f"刷新 token 失败：HTTP {r.status_code} {msg}")
         payload = data["data"]
         if not isinstance(payload, dict):
             raise CredentialError('刷新令牌返回了无效凭证，已保留原凭证，请稍后重试或授权登录')
@@ -507,10 +532,27 @@ class CredentialManager:
             self._refresh()
             return self.export_json()
 
+    @staticmethod
+    def _desktop_version() -> str:
+        try:
+            from admin import client_profile as cprofile
+            return str(cprofile.risk_headers().get("X-IDE-Version")
+                       or cprofile.DEFAULTS["desktop_version"])
+        except Exception:
+            return "5.13.2"
+
+    @staticmethod
+    def _cn_domain(auth: dict) -> str:
+        dom = str((auth or {}).get("domain") or "").strip()
+        if dom and "codebuddy.cn" not in dom:
+            return dom
+        return "www.workbuddy.cn"
+
     def _build_headers_from(self, auth: dict, account: dict) -> dict:
         self._validate_auth({'auth': auth})
-        domain = auth.get("domain") or DEFAULT_DOMAIN
+        domain = self._cn_domain(auth)
         token = auth.get('accessToken', '')
+        ver = self._desktop_version()
         h = {
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -518,6 +560,9 @@ class CredentialManager:
             "X-User-Id": account.get("uid", ""),
             "X-Domain": domain,
             "User-Agent": client_user_agent(),
+            "X-Client-Version": ver,
+            "X-Client-Platform": "windows",
+            "X-Client-Product": "WorkBuddy",
         }
         # 企业账号才发归属头：官方只在 enterpriseId 非空时设置它们，
         # 个人账号请求里根本没有这两个头（发空值反而是特征）。
@@ -554,6 +599,11 @@ class CredentialManager:
         if extra:
             h.update(extra)
         self._apply_device_headers(h, s)
+        try:
+            from admin.platform.workbuddy.core.device_id import strip_forbidden_headers
+            h = strip_forbidden_headers(h)
+        except Exception:
+            pass
         return h
 
     def _apply_device_headers(self, headers: dict, session: dict) -> None:
@@ -566,16 +616,23 @@ class CredentialManager:
         只补缺：调用方显式给了这个头就听调用方的。刷新令牌那条路不经过这里
         （`_refresh` 自己拼头），与官方一致 —— 官方也不在换票请求上带设备号。
         """
-        if any(key.lower() == "x-device-id-list" for key in headers):
-            return
-        try:
-            from admin.platform.workbuddy.core import qimei
+        uid = str((session.get("account") or {}).get("uid") or "")
+        if not any(key.lower() == "x-device-id-list" for key in headers):
+            try:
+                from admin.platform.workbuddy.core import qimei
 
-            headers.update(qimei.device_headers(
-                uid=str((session.get("account") or {}).get("uid") or ""),
-                auth=session.get("auth") or {}))
-        except Exception:          # 设备号出问题绝不能挡住业务请求
-            pass
+                headers.update(qimei.device_headers(
+                    uid=uid, auth=session.get("auth") or {}))
+            except Exception:      # 设备号出问题绝不能挡住业务请求
+                pass
+        if not any(key.lower() == "x-device-token" for key in headers):
+            try:
+                from admin.platform.workbuddy.core import device_token_store
+                device_token = device_token_store.token_for(uid)
+                if device_token:
+                    headers["X-Device-Token"] = device_token
+            except Exception:
+                pass
 
     def _headers_without_refresh(self, extra: dict | None = None) -> dict:
         """Return current headers without checking the expiry timestamp."""
@@ -636,7 +693,20 @@ class CredentialManager:
         try:
             self._refresh_rejected_token(headers)
             retry_headers = self._headers_without_refresh(extra)
-        except Exception:
+        except Exception as refresh_exc:
+            # 401 后刷新也失败：把刷新失败原因和首次 401 的 WWW-Authenticate 一起挂到
+            # 响应对象上，让 `_request_backend` 抛出的 UpstreamError 携带完整证据，
+            # 不再只剩一张空壳 HTML（余额刷新 502 也只剩「见上游原文」）。
+            try:
+                from admin.upstream_auth_guard import auth_challenge
+                parts = []
+                ch = auth_challenge(getattr(response, "headers", None))
+                if ch:
+                    parts.append(f"[www-authenticate: {ch}]")
+                parts.append(f"[token-refresh failed: {str(refresh_exc)[:360]}]")
+                setattr(response, "_mirai_auth_detail", " ".join(parts))
+            except Exception:
+                pass
             return response
         return send(retry_headers)
 
@@ -683,7 +753,17 @@ class CredentialManager:
         except Exception as e:
             raise RuntimeError(f"后端请求网络失败 {method} {path}: {e}")
         if r.status_code != 200:
-            raise _upstream_error()(f"后端请求失败 {method} {path}", r.status_code, r.text)
+            body_text = r.text or ""
+            extra_detail = getattr(r, "_mirai_auth_detail", "")
+            try:
+                from admin.upstream_auth_guard import with_auth_challenge
+                body_text = with_auth_challenge(r.headers, body_text)
+            except Exception:
+                pass
+            if extra_detail and extra_detail not in body_text:
+                # refresh 返回的 12153 JSON 放前面，方便 error_info 直接解析出 msg/code。
+                body_text = f"{extra_detail}\n{body_text}"
+            raise _upstream_error()(f"后端请求失败 {method} {path}", r.status_code, body_text)
         try:
             data = r.json()
         except Exception as e:

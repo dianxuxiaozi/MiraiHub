@@ -71,6 +71,17 @@ def error_info(body: str, status: int = 0) -> dict:
         code = next((c for c in codes if c not in ('0', '200')), None)
     message = next((obj[k] for k in ('msg', 'message', 'detail', 'details')
                     if isinstance(obj.get(k), str)), None) if obj else None
+    if not message:
+        # 边缘网关（APISIX / openresty）的 401/403 HTML 页没有 JSON msg，真正原因
+        # 在 `WWW-Authenticate`（已被转成 `[www-authenticate: ...]` 前缀）里。
+        # 把它提到 message，后台 `upstream.message` 与错误提示才不会只剩空值。
+        challenge = re.search(r'\[www-authenticate:\s*([^\]]+)\]', raw, re.I)
+        if challenge:
+            message = f"网关鉴权拒绝：{challenge.group(1).strip()}"[:300]
+        else:
+            title = re.search(r'<title>([^<]{3,120})</title>', raw, re.I)
+            if title:
+                message = f"上游边缘拦截：{title.group(1).strip()}"[:300]
     display = obj.get('displayMsg') if obj else None
     client = _MESSAGES.get(code or str(status or http_status(raw)), {})
     return {'http_status': status or http_status(raw) or None, 'code': code,
@@ -105,13 +116,15 @@ def stored_info(value: str, fallback: str = '') -> dict:
 #:                              RT 可能还活着，过一阵也可能自己好，重登未必需要
 #:   expired / 12153          → 到期或应用层抖动，先重试一轮再判
 #:
-#: 顺序有意义：`gateway401` 排在最前，因为这类响应的 body 里没有任何业务信封，
-#: 拿它去匹配 `invalid_grant` 只会误判。
+#: 顺序有意义：`revoked` 最优先——上游 APISIX 返回 `Session has been revoked` 时，
+#: body 里也同时带 `openresty` / `401 authorization required` 字样，若先匹配
+#: `gateway401` 就会把**明确吊销**误判成「网关临时拦截」，号永远留在 active。
 _DEAD_KINDS = (
+    ("revoked", ("refresh token revoked", "token revoked",
+                 "has been revoked", "已被吊销", "please login again",
+                 'error="invalid_token"', '"error":"invalid_token"', "invalid_token")),
     ("gateway401", ("401 authorization required", "apisix", "openresty",
                     "403 forbidden")),
-    ("revoked", ("refresh token revoked", "token revoked",
-                 "has been revoked", "已被吊销")),
     ("expired", ("invalid_grant: expired", "refresh token expired",
                  "token expired")),
     ("invalid_grant", ("invalid_grant", "offline user session",

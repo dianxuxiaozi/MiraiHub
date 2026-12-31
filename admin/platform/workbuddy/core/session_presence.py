@@ -81,7 +81,17 @@ def enabled() -> bool:
 
 
 def loop_enabled() -> bool:
-    return os.getenv("ADMIN_WB_PRESENCE_LOOP", "0").strip().lower() \
+    """后台心跳线程是否开启。**默认开启**（2026-12-31 由 0 改为 1）。
+
+    为什么不靠 `.env` 打开：`sessions/report` 是告诉上游「这台设备在线」的
+    唯一动作，心跳是它的续期。一个从不上报设备会话的调用方，在上游眼里就是
+    「没有设备会话的纯令牌持有者」—— 这正是风控撤销 refreshToken 的靶子。
+    这类安全性默认值必须内置在代码里，否则打包分发出去、别人 `.env` 里没有
+    这一行，行为就退回旧的错误状态。
+
+    显式写 `0`/`off` 仍可关闭（排障时想静音出站请求用）。
+    """
+    return os.getenv("ADMIN_WB_PRESENCE_LOOP", "1").strip().lower() \
         not in _DISABLED + ("",)
 
 
@@ -93,10 +103,23 @@ def _client() -> httpx.Client:
         verify=ssl_context(), trust_env=upstream_trust_env())
 
 
+def _device_token_header() -> dict:
+    try:
+        from admin.platform.workbuddy.core import device_token_store
+        tok = device_token_store.token_for("")
+        if tok:
+            return {"X-Device-Token": tok}
+    except Exception:
+        pass
+    return {}
+
+
 def _headers(token: str, domain: str = "", device: dict | None = None) -> dict:
-    h = {"Authorization": "Bearer " + str(token), "Accept": "application/json"}
+    h = {"Authorization": "Bearer " + str(token), "Accept": "application/json",
+         "User-Agent": "WorkBuddy/5.13.2"}
     if domain:
-        h["X-Domain"] = domain
+        h["X-Domain"] = "www.workbuddy.cn" if domain in ("", "copilot.tencent.com", "www.codebuddy.cn") else domain
+    h.update(_device_token_header())
     h.update(device or {})
     return h
 
@@ -130,7 +153,14 @@ def report(endpoint: str, token: str, *, uid: str = "", domain: str = "",
 
     value = dev.resolve(uid, auth)
     name = dev.name_for(uid, auth)
-    fp = fingerprint(value, name, uid, enterprise_id)
+    # 指纹里带上本次登录的 sessionState：同一进程内「退出重登 / 重新接力登录」
+    # 产生了新的会话，必须重新向服务端上报 sessions/report；同一会话的重复调用
+    # 才去重（避免重复上报刷量）。
+    sess_id = ""
+    if isinstance(auth, dict):
+        inner = auth.get("auth") if isinstance(auth.get("auth"), dict) else auth
+        sess_id = str(inner.get("sessionState") or "")
+    fp = fingerprint(value, name, uid, enterprise_id + ":" + sess_id)
     with _lock:
         if fp in _reported:
             return {"ok": True, "skipped": "already-reported"}

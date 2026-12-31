@@ -455,6 +455,15 @@ def public_view(account: Account, *, quota: dict | None = None,
         # 凭证时效：QQ/微信 token 实测只活约 2 小时（上游不下发 expires_in），
         # 控制台据此提前亮「该重新授权了」，不必等一次 401 才发现。
         "token_expiry": token_expiry_hint(data),
+        # 工具风控（带 `tools` 被 4100406）：控制台据此直接标「工具风控中」，
+        # 不用人工记哪个号脏了。`tools_block_until` 只对未来时间算生效。
+        "tools_blocked": bool(
+            getattr(account, "tools_block_until", None)
+            and account.tools_block_until > datetime.utcnow()),
+        "tools_block_until": (
+            account.tools_block_until.isoformat()
+            if getattr(account, "tools_block_until", None) else None),
+        "tools_block_code": getattr(account, "tools_block_code", "") or "",
     }
     if include_credential:
         view["credential"] = data

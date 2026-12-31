@@ -1307,6 +1307,13 @@ def record_usage(db: Session, *, key_id: int, account_id: int, model: str,
             cached = _int(usage.get("cache_read_input_tokens"))
     # 上游明确给了积分就用它（Qoder 的 `x_qoder_credits` 在模型目录里
     # 不代表真实计费，只有响应 usage 才是权威值）；没给才按倍率估算。
+    #
+    # 2026-12-31 实测结论：**不要把 WorkBuddy 的 `credit` 单数键接进来**。
+    # 它的 SSE 收尾帧确实带 `"credit": 0`，但连**付费模型**也恒为 0
+    # （`deepseek-v4.1-flash-paid` 走付费通道，回报的同样是 0），
+    # 说明这个字段上游根本没在算。若在这里把它当权威值，等于让全平台免费。
+    # 真正的免费信息在**模型目录的倍率**里（`credits: "x0.00"`），
+    # 由 `credits_for()` 按下发时的倍率结算，那才是准的。
     reported = usage.get("credits")
     if isinstance(reported, (int, float)) and not isinstance(reported, bool) and reported >= 0:
         credits = float(reported)

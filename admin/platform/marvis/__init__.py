@@ -70,9 +70,25 @@ def _validate_qimei_pool() -> None:
     qimei_assign.install_orm_hooks()
 
 
+def _start_tools_probe() -> None:
+    """启动「带 tools 被 4100406」自动巡检（实现见 `services/tools_probe.py`）。
+
+    放在 `install()` 里而不是 `server.py` 的 startup：平台模块自己管自己的
+    常驻行为，加平台时不必再动核心启动流程。任何失败都只记日志 —— 一个
+    巡检线程起不来，不该拖住整个网关转发。
+    """
+    try:
+        from admin.platform.marvis.services import tools_probe
+
+        tools_probe.maybe_start()
+    except Exception:  # noqa: BLE001
+        logger.warning("Marvis 工具风控巡检启动失败（不影响转发）", exc_info=True)
+
+
 def install() -> None:
     """登记 PlatformSpec（幂等）。"""
     _validate_qimei_pool()
+    _start_tools_probe()
     from admin.platform import registry as _registry
 
     for realm in REALMS:

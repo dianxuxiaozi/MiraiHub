@@ -482,12 +482,125 @@ class WafIpGate:
 
     def remaining(self) -> int:
         with self._lock:
-            return max(0, math.ceil(self._until - time.monotonic()))
+            return _ceil_seconds(self._until - time.monotonic())
 
     def reset(self) -> None:
         with self._lock:
             self._hits.clear()
             self._until = 0.0
+
+
+def _ceil_seconds(delta: float) -> int:
+    """把「还剩多少秒」向上取整，并吃掉浮点噪声。
+
+    为什么需要：`time.monotonic()` 的量级在 Windows 上能到 3.5e6，往它身上加
+    1800 会丢精度 —— 减回来时可能得到 `1800.0000000005`，`ceil` 就成了 **1801**。
+    这类「凭空多一秒」在测试里是偶发失败，在生产里是 `Retry-After` 偶尔比窗口长
+    一秒。减掉一个远小于任何真实时长的 ε 就能稳定下来。
+    """
+    return max(0, math.ceil(float(delta) - 1e-6))
+
+
+class RestrictionGate:
+    """11140 风控「连坐」保护（对齐 misakano7545/workbuddy2api-panel）。
+
+    ## 为什么单个号冷却还不够
+
+    11140 是**账号级授权风控**（`request illegal from an unapproved channel`）。
+    一个号命中，把它自己冷却掉、换下一个号，看起来没问题 —— 但如果上游这次是
+    按「渠道 / 出口 / 批次」收紧，换号就是**把整池账号一个个送进风控**：
+    每换一次多黑一个号，一次用户请求能污染全池。
+
+    ## 判定
+
+    * 窗口内（默认 15 分钟）**不同账号**命中 11140 达到阈值（默认 2）→ 全池暂停；
+    * 暂停期内新命中**不续期**（保守：不做主动探测，让窗口自然结束）；
+    * 单号反复命中永不触发 —— 只数不同账号，同号冷却阈值由调用方负责。
+
+    ## 与 `WafIpGate` 的分工
+
+    `WafIpGate` 判的是「出口 IP 被 WAF 拦」，`RestrictionGate` 判的是「账号层面
+    被按批收紧」。两者表现相似（都该停止轮转），但成因与处置不同，所以各存一份
+    状态、各自可独立关闭。
+
+    ## 开关（全部走环境变量，改完重启生效）
+
+        ADMIN_WB_RESTRICTION_HOLD=1800      暂停时长（秒）；0 = 关闭整个保护
+        ADMIN_WB_RESTRICTION_WINDOW=900     判定窗口（秒）
+        ADMIN_WB_RESTRICTION_THRESHOLD=2    窗口内需要几个**不同**账号
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._hits: dict[str, float] = {}
+        self._until = 0.0
+        self._last_activate = 0.0
+        self._activations = 0
+
+    # -- 配置（每次现读，改环境变量重启即生效）-------------------------------
+    @staticmethod
+    def _num(name: str, default: float) -> float:
+        try:
+            return float(os.getenv(name, "") or default)
+        except (TypeError, ValueError):
+            return float(default)
+
+    def hold_seconds(self) -> float:
+        return max(0.0, self._num("ADMIN_WB_RESTRICTION_HOLD", 1800.0))
+
+    def window_seconds(self) -> float:
+        return max(30.0, self._num("ADMIN_WB_RESTRICTION_WINDOW", 900.0))
+
+    def threshold(self) -> int:
+        return max(2, int(self._num("ADMIN_WB_RESTRICTION_THRESHOLD", 2)))
+
+    def enabled(self) -> bool:
+        return self.hold_seconds() > 0
+
+    # -- 状态机 -------------------------------------------------------------
+    def note(self, uid: str) -> bool:
+        """记一次某账号的 11140；返回记账后「全池暂停」是否激活。"""
+        if not self.enabled():
+            return False
+        now = time.monotonic()
+        with self._lock:
+            if now < self._until:
+                return True                      # 暂停期内：不续期、不记账
+            self._hits[str(uid or "-")] = now
+            window = self.window_seconds()
+            self._hits = {u: t for u, t in self._hits.items() if now - t <= window}
+            if len(self._hits) >= self.threshold():
+                self._until = now + self.hold_seconds()
+                self._last_activate = now
+                self._activations += 1
+                self._hits.clear()
+                return True
+            return False
+
+    def active(self) -> bool:
+        with self._lock:
+            return time.monotonic() < self._until
+
+    def remaining(self) -> int:
+        with self._lock:
+            return _ceil_seconds(self._until - time.monotonic())
+
+    def reset(self) -> None:
+        with self._lock:
+            self._hits.clear()
+            self._until = 0.0
+
+    def snapshot(self) -> dict:
+        with self._lock:
+            return {
+                "active": time.monotonic() < self._until,
+                "remaining_s": _ceil_seconds(self._until - time.monotonic()),
+                "window_s": self.window_seconds(),
+                "threshold": self.threshold(),
+                "hold_s": self.hold_seconds(),
+                "tracked_uids": len(self._hits),
+                "activations": self._activations,
+            }
 
 
 # ---------------------------------------------------------------------------
@@ -1050,18 +1163,31 @@ class PoolRuntime:
         self.inflight = InFlight()
         self.recent = RecentPick()
         self.waf = WafIpGate()
+        #: 11140 连坐保护：窗口内多个账号被风控 → 全池暂停派发。
+        self.restriction = RestrictionGate()
         self.sticky = StickyRouter()
 
     def configure(self, *, max_in_flight: int, sticky_enabled: bool,
-                  sticky_ttl_s: float, sticky_gc_s: float) -> None:
+                  sticky_ttl_s: float, sticky_gc_s: float,
+                  slow_limit: int | None = None) -> None:
         """按配置装配（启动时调用一次）。"""
         self.max_in_flight = max_in_flight
+        #: 慢速模式的单号并发上限（参考实现 hub v2.9.6 的 slow_mode）。
+        #: 0 = 不限制，行为与原来完全一致。取值来源：显式传参 > 环境变量。
+        if slow_limit is None:
+            try:
+                slow_limit = int(os.getenv("ADMIN_WB_SLOW_CONCURRENCY", "0") or 0)
+            except (TypeError, ValueError):
+                slow_limit = 0
+        self.slow_limit = max(0, int(slow_limit or 0))
         self.sticky = StickyRouter(ttl_s=sticky_ttl_s, gc_interval_s=sticky_gc_s,
                                    enabled=sticky_enabled)
         if sticky_enabled:
             self.sticky.start_gc()
 
     max_in_flight: int = 0
+    #: 慢速模式的单号并发上限（0 = 关闭）。
+    slow_limit: int = 0
 
     def key_for(self, account: Any) -> str:
         """该账号的在途计数键（见 :func:`account_key`）。
@@ -1079,6 +1205,14 @@ class PoolRuntime:
     def limit_for(self, account: Any) -> int:
         value = getattr(account, "max_in_flight", None)
         base = max(0, int(self.max_in_flight if value is None else value))
+        # 慢速模式：把「单号并发」压到上限以内。
+        #
+        # 语义与 hub 的 slow_mode 一致 —— 它锁的是**同一个健康账号上的并发**，
+        # 不是「整个池子只许一个在途」。base=0（不限）时也要被这条盖住，否则
+        # 慢速模式在最常见的「不限并发」配置下等于没开。
+        slow = max(0, int(getattr(self, "slow_limit", 0) or 0))
+        if slow > 0:
+            base = slow if base <= 0 else min(base, slow)
         if base <= 0:
             return base
         # 冷号回温：久未调用的账号先只放 1 个在途。

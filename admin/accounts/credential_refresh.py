@@ -31,6 +31,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import threading
@@ -57,6 +58,30 @@ VERDICT_SKIPPED = "skipped"
 
 #: 只有这些「死法」是应用层明确拒绝 —— OAuth 语义上的终态。
 _DEAD_KINDS = ("revoked", "expired", "invalid_grant", "12153")
+
+#: 「刷新已发出但结果未知」的落盘键前缀（`system_settings` 里一件一账号）。
+#:
+#: 为什么必须落盘：`refreshToken` 是一次性轮换的。请求发出去了、响应丢了，
+#: 上游**很可能已经消费**了这枚 RT；此时再拿同一枚去刷，上游会把它当成
+#: 「旧令牌重放」，直接吊销整条 RT 链（`invalid_grant: refresh token revoked`），
+#: 账号从此恒 401 —— 这就是参考实现 hub v2.9.4（PR #277）专门保护的那个坑。
+#: 进程内存记不住重启，所以必须进库。
+UNCERTAIN_KEY_PREFIX = "refresh:uncertain:"
+#: 未知结果的有效保护期（秒）。超过就允许再试：真实的 RT 有 60 天窗口，
+#: 24 小时后仍没有明确结论，继续挡下去只会把一个能自愈的号长期冻住。
+UNCERTAIN_TTL_SECONDS = 24 * 3600
+
+#: 「请求根本没发出去」的指纹。只有这些可以安全重试（RT 一定没被消费）。
+#:
+#: 口径是**保守**的：认不出来的一律按「已发出」处理 —— 多等 24 小时，
+#: 好过把一枚可能已被消费的 RT 再送一次、换来整条链被吊销。
+_PRESEND_MARKERS = (
+    "connecterror", "connecttimeout", "connect timed out",
+    "connection refused", "no route to host",
+    "getaddrinfo", "name or service not known", "nodename nor servname",
+    "tunnel connection failed", "proxy error",
+    "certificate verify failed", "sslerror", "ssl error",
+)
 
 
 @dataclass
@@ -243,6 +268,105 @@ def _cas_write(db, account_id: int, original: str, updated: str) -> bool:
 
 
 # ---------------------------------------------------------------------------
+# 「刷新已发出但结果未知」的保护（hub v2.9.4 / PR #277 的同款约束）
+# ---------------------------------------------------------------------------
+
+def _rt_digest(rt: str) -> str:
+    """RT 的短摘要（只用来比对，**不落明文**）。"""
+    return hashlib.sha256(str(rt or "").encode("utf-8")).hexdigest()[:32]
+
+
+def sent_before_failure(error: str) -> bool:
+    """这次刷新失败时，请求**是否已经发出**？
+
+    只有「连接都没建立起来」的失败才算没发出（RT 一定没被消费，可以立刻重试）；
+    读超时 / 连接被重置 / 5xx / 空响应 / 重定向，一律按**已发出**处理 —— 上游
+    可能已经轮换了这枚 RT，再拿它去刷就是「旧令牌重放」，会把整条链吊销。
+    """
+    text = str(error or "").lower()
+    if not text:
+        return True                       # 认不出来 → 保守当已发出
+    return not any(marker in text for marker in _PRESEND_MARKERS)
+
+
+def replay_blocked(record: dict | None, digest: str, now: float,
+                   ttl: int = UNCERTAIN_TTL_SECONDS) -> bool:
+    """同 `(账号, 当前 RT)` 是否还在「结果未知」保护期内。**纯函数，便于测试**。"""
+    if not record or not digest:
+        return False
+    if str(record.get("digest") or "") != str(digest):
+        return False
+    raw_at = record.get("at")
+    try:
+        at = float(raw_at)
+    except (TypeError, ValueError):
+        return False
+    if at <= 0:
+        # 没有时间戳就是没有证据：宁可放行（并在下一次失败时重新记一条），
+        # 也不要靠一个来历不明的时间把账号无限期冻住。
+        return False
+    return (float(now) - at) < ttl
+
+
+def _uncertain_key(uid: str) -> str:
+    return UNCERTAIN_KEY_PREFIX + str(uid or "")
+
+
+def _scratch(db):
+    """独立短会话：不碰调用方事务，写完别人立刻可见。"""
+    from sqlalchemy.orm import Session as _Session
+
+    return _Session(bind=db.get_bind(), expire_on_commit=False)
+
+
+def read_uncertain(db, uid: str) -> dict:
+    from admin.models import SystemSetting
+
+    try:
+        with _scratch(db) as probe:
+            row = probe.get(SystemSetting, _uncertain_key(uid))
+            if row is None or not row.value:
+                return {}
+            data = json.loads(row.value)
+            return data if isinstance(data, dict) else {}
+    except Exception:                                          # noqa: BLE001
+        return {}
+
+
+def write_uncertain(db, uid: str, digest: str, error: str) -> None:
+    from admin.models import SystemSetting
+
+    try:
+        with _scratch(db) as probe:
+            key = _uncertain_key(uid)
+            row = probe.get(SystemSetting, key)
+            payload = json.dumps(
+                {"digest": digest, "at": time.time(),
+                 "error": str(error or "")[:300]}, ensure_ascii=False)
+            if row is None:
+                probe.add(SystemSetting(key=key, value=payload))
+            else:
+                row.value = payload
+            probe.commit()
+    except Exception:                                          # noqa: BLE001
+        _logger.debug("记录「刷新结果未知」失败 uid=%s", str(uid or "")[:8],
+                      exc_info=True)
+
+
+def clear_uncertain(db, uid: str) -> None:
+    from admin.models import SystemSetting
+
+    try:
+        with _scratch(db) as probe:
+            row = probe.get(SystemSetting, _uncertain_key(uid))
+            if row is not None and (row.value or "{}") != "{}":
+                row.value = "{}"
+                probe.commit()
+    except Exception:                                          # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------------------
 # 会话构造
 # ---------------------------------------------------------------------------
 
@@ -288,6 +412,11 @@ def _classify_failure(error: str, status: int) -> tuple[str, str]:
     text = str(error or "")
     status = int(status or upstream_errors.http_status(text) or 0)
     kind = upstream_errors.refresh_dead_kind(text)
+    # APISIX 明确回 `Session has been revoked` / `invalid_token` 时，虽然 body 是
+    # HTML 页，它已经给出了权威判词（凭证被上游作废），必须先判 dead，不能被
+    # 页面里的 `openresty` 字样归为 gateway401/inconclusive。
+    if kind == "revoked" and status in (0, 400, 401):
+        return VERDICT_DEAD, kind
     if kind == "gateway401" or status >= 500 or status == 429:
         return VERDICT_INCONCLUSIVE, kind
     if kind in _DEAD_KINDS:
@@ -408,6 +537,20 @@ def refresh_credentials(db, account, *, force: bool = False,
         return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, auth_json=original,
                               error="凭证里没有 refreshToken，无法续期")
 
+    # ---- 防重放闸门（hub v2.9.4 / PR #277）----
+    #
+    # 上一次刷新「已发出但结果未知」（读超时 / 连接重置 / 5xx / 空响应）时，
+    # 上游很可能已经轮换了这枚 RT。此时再拿同一枚去刷，就是旧令牌重放，
+    # 上游会把整条 RT 链吊销 —— 那才是真正不可逆的退登。
+    # 所以在同一枚 RT 上挡住了：宁可这一轮判 inconclusive（不罚号、不动 RT），
+    # 也不把账号送进「恒 401」。
+    digest = _rt_digest(rt)
+    if replay_blocked(read_uncertain(db, uid), digest, time.time()):
+        return RefreshOutcome(
+            verdict=VERDICT_INCONCLUSIVE, auth_json=original,
+            error=("上一次刷新已发出但结果未知（响应丢失 / 超时），"
+                   "本轮不重放同一枚 refreshToken；等它自然到期或人工重登"))
+
     key = _key(uid, rt)
     with _STATE:
         cached = _RENEWED.get(key)
@@ -451,6 +594,7 @@ def refresh_credentials(db, account, *, force: bool = False,
     call.done.set()
 
     if res.ok:
+        clear_uncertain(db, uid)                 # 有明确结论了，解闸
         persisted = _cas_write(db, account_id, original, res.auth_json)
         if persisted:
             current = res.auth_json
@@ -471,6 +615,18 @@ def refresh_credentials(db, account, *, force: bool = False,
         return outcome
 
     _close(res.session)
+    # 失败侧记账：只有「请求确实发出去了、但没有结论」才落保护期。
+    # 应用层明确判死（revoked / invalid_grant / 12153 …）不需要保护 ——
+    # 那枚 RT 已经确定不能用，再刷也是同一句话。
+    try:
+        from admin.networking import upstream_errors as _ue
+
+        if _ue.refresh_dead_kind(res.error) in _DEAD_KINDS:
+            clear_uncertain(db, uid)
+        elif sent_before_failure(res.error):
+            write_uncertain(db, uid, digest, res.error)
+    except Exception:                                          # noqa: BLE001
+        pass
     return _failure_outcome(db, account_id, original, res, proxy=proxy,
                             enterprise_id=enterprise_id,
                             keep_session=keep_session)

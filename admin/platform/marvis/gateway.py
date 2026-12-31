@@ -32,6 +32,7 @@ uvicorn，所以任何同步上游调用只要留在事件循环线程上，就�
 from __future__ import annotations
 
 import asyncio
+import io
 import inspect
 import json
 import logging
@@ -40,6 +41,8 @@ import random
 import re
 import threading
 import time
+import uuid
+from datetime import datetime, timedelta
 
 from fastapi import Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -55,6 +58,319 @@ logger = logging.getLogger("admin.platform.marvis.gateway")
 PUBLIC = endpoints.PLATFORM
 STORAGE = marvis_accounts.PLATFORM
 MAX_ATTEMPTS = 3
+
+#: 「带 tools 就被上游 4100406」的账号冷却表（2026-12-30 实测发现）：
+#: 部分账号（如本机池里的 620/623/624）只要请求里带非空 `tools` 数组，上游 0.3s
+#: 就回 403 4100406（哪怕只是一个 `foo` 天气工具）；同一账号不带 `tools`、或带
+#: 原样系统提示词首行全部 200。这种拦截与提示词内容无关、换号立刻能过，但按
+#: 原逻辑「content_block 一律不换号」会让粘在这些号上的会话每次必挂。
+#: 结构：{account_id: 过期时间戳(time.time())}
+_TOOLS_CONTENT_BLOCK_UNTIL: dict[int, float] = {}
+TOOLS_CONTENT_BLOCK_COOLDOWN_S = 15 * 60
+
+#: DB 侧工具风控标记的读取缓存（秒）。选号是热路径，但带 tools 的请求本身
+#: 不多，15 秒的窗口足以把「每轮循环都查一次库」压成「每 15 秒一次」。
+_TOOLS_BLOCK_DB_TTL_S = 15
+_TOOLS_BLOCK_DB_CACHE: dict = {"at": 0.0, "ids": set()}
+
+
+def _mark_tools_blocked(db, account_id: int, *, code: str = "4100406",
+                        seconds: float | None = None) -> None:
+    """给账号打「带 tools 被上游拒绝」标记：内存冷却表 + **落库**。
+
+    为什么要落库（2026-12-31）：这份标记原来只活在进程内存里，网关一重启
+    就全丢，于是重启后的第一批带 tools 请求又会先撞一遍脏号；巡检脚本辛辛苦
+    苦探出来的结果也没人接力。落库之后：
+      · 重启不丢，选号从第一天就避开脏号；
+      · 巡检 / 探针 / 网关命中三条路写同一份事实；
+      · 账号列表能直接显示「工具风控中」，不用人工记。
+    """
+    aid = int(account_id or 0)
+    if not aid:
+        return
+    span = float(seconds if seconds is not None else TOOLS_CONTENT_BLOCK_COOLDOWN_S)
+    _TOOLS_CONTENT_BLOCK_UNTIL[aid] = time.time() + span
+    _TOOLS_BLOCK_DB_CACHE["at"] = 0.0  # 让下一次读缓存立刻失效
+    if db is None:
+        return
+    try:
+        from admin.models import Account
+
+        row = db.get(Account, aid)
+        if row is None:
+            return
+        now = datetime.utcnow()
+        row.tools_block_until = now + timedelta(seconds=span)
+        row.tools_block_at = now
+        row.tools_block_code = str(code or "")
+        db.commit()
+    except Exception:  # noqa: BLE001 - 标记写失败不能影响主流程
+        logger.warning("Marvis 工具风控标记写库失败 acc=%s", aid, exc_info=True)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _tools_blocked_accounts(db=None) -> set[int]:
+    """当前处于「带 tools 被拒」状态的账号 id 集合（内存 ∪ DB，过期的自动失效）。
+
+    传 `db` 时会把库里未过期的标记并进来 —— 这样网关重启、多 worker、
+    巡检脚本标记过的号，在任意一条路径上都能被同一套选号排除。
+    """
+    now = time.time()
+    expired = [aid for aid, until in _TOOLS_CONTENT_BLOCK_UNTIL.items() if until <= now]
+    for aid in expired:
+        _TOOLS_CONTENT_BLOCK_UNTIL.pop(aid, None)
+    ids = set(_TOOLS_CONTENT_BLOCK_UNTIL.keys())
+    if db is None:
+        return ids
+    cached_at = float(_TOOLS_BLOCK_DB_CACHE.get("at") or 0)
+    if cached_at and (time.time() - cached_at) < _TOOLS_BLOCK_DB_TTL_S:
+        return ids | set(_TOOLS_BLOCK_DB_CACHE.get("ids") or set())
+    try:
+        from admin.models import Account
+
+        rows = (db.query(Account.id)
+                .filter(Account.platform == STORAGE,
+                        Account.tools_block_until.isnot(None),
+                        Account.tools_block_until > datetime.utcnow())
+                .all())
+        db_ids = {int(r[0]) for r in rows}
+        _TOOLS_BLOCK_DB_CACHE.update({"at": time.time(), "ids": db_ids})
+        ids |= db_ids
+    except Exception:  # noqa: BLE001 - 列还没迁移时退化成纯内存表
+        logger.debug("Marvis 工具风控标记读库失败，退化为内存表", exc_info=True)
+    return ids
+
+
+def clear_tools_block_for_account(account_id: int, db=None) -> None:
+    """账号重新授权洗号成功（或探针实测已恢复）后，把标记从内存与库里一起清掉。"""
+    aid = int(account_id or 0)
+    _TOOLS_CONTENT_BLOCK_UNTIL.pop(aid, None)
+    _TOOLS_BLOCK_DB_CACHE["at"] = 0.0
+    if db is None or not aid:
+        return
+    try:
+        from admin.models import Account
+
+        row = db.get(Account, aid)
+        if row is None:
+            return
+        row.tools_block_until = None
+        row.tools_block_at = None
+        row.tools_block_code = ""
+        db.commit()
+    except Exception:  # noqa: BLE001
+        logger.debug("Marvis 清工具风控标记失败 acc=%s", aid, exc_info=True)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+# ---------------------------------------------------------------------------
+# 单号「带 tools 请求」滑动窗口限速（2026-12-31）
+# ---------------------------------------------------------------------------
+#
+# 4100406 是上游按**票据的使用行为**打上的分（实测：刷新不换票面、换 guid
+# 直接被 -107 拒绝、协议层一切字段都洗不掉，只有换票才行）。既然如此，
+# 能主动做的事就只剩一件：**别让一张票被工具请求打满**。
+#
+# 最容易被标记的形状是「会话亲和把同一段对话钉在一张票上 + 这段对话高频调工具」
+# —— DSH 这类编码 Agent 正好是这个形状（单条请求几 MB、每轮都带 tools）。
+# 这里给带 tools 的请求加单号上限：超了就轮给别的号。普通对话的粘性与前缀
+# 缓存完全不动（不带 tools 请求根本不进这个窗口）。
+#
+# 全池都超限时**自动放开**：宁可某张票多担一点，也不能把工具请求卡死。
+
+TOOLS_RATE_WINDOW_S = float(os.getenv("MARVIS_TOOLS_RATE_WINDOW_S") or 60)
+#: 每号每窗口最多承接多少次带 tools 请求；0 = 关闭限速。
+TOOLS_RATE_MAX = max(0, int(os.getenv("MARVIS_TOOLS_RATE_MAX") or 20))
+_TOOLS_CALL_AT: dict[int, list[float]] = {}
+
+
+def _tools_rate_limited() -> set[int]:
+    """最近窗口内带 tools 请求已达上限的账号 id 集合。"""
+    if TOOLS_RATE_MAX <= 0:
+        return set()
+    now = time.time()
+    horizon = now - TOOLS_RATE_WINDOW_S
+    limited: set[int] = set()
+    for aid, stamps in list(_TOOLS_CALL_AT.items()):
+        fresh = [t for t in stamps if t > horizon]
+        if not fresh:
+            _TOOLS_CALL_AT.pop(aid, None)
+            continue
+        _TOOLS_CALL_AT[aid] = fresh
+        if len(fresh) >= TOOLS_RATE_MAX:
+            limited.add(aid)
+    return limited
+
+
+def _note_tools_call(account_id) -> None:
+    """记一次「这张票承接了一发带 tools 的请求」。"""
+    if TOOLS_RATE_MAX <= 0:
+        return
+    aid = int(account_id or 0)
+    if aid:
+        _TOOLS_CALL_AT.setdefault(aid, []).append(time.time())
+
+
+# ---------------------------------------------------------------------------
+# 无干净号可换时的「去 tools 文本兜底」
+# ---------------------------------------------------------------------------
+#
+# 实测：带 tools 风控的账号（620/623/624）去掉 `tools` 字段后请求 200；把工具
+# schema 写进普通 user 提示词、约定输出 `<tool_call>{...}</tool_call>`，模型能正确
+# 产出调用 JSON。当号池里所有可用号都在 `_TOOLS_CONTENT_BLOCK_UNTIL` 里（或本轮
+# 把候选号试遍了全是 4100406）时，走这条降级保证工具调用不中断，再把模型输出
+# 还原成标准 OpenAI `tool_calls`（非流式直接改 message，流式合成标准 SSE 帧）。
+
+_TOOL_CALL_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.S)
+
+
+def _apply_text_tool_fallback(body: dict) -> None:
+    """**就地**把 `tools` 声明转成普通 user 说明并移除 `tools` / `tool_choice`。
+
+    就地改 `upstream_body` 是为了让上层 `chat_completions` 能读到
+    `body["_text_tool_fallback"]` 标记，把模型输出的 `<tool_call>` 转回标准格式。
+    """
+    tools = body.pop("tools", None) or []
+    body.pop("tool_choice", None)
+    body.pop("parallel_tool_calls", None)
+    body.pop("_text_tool_fallback", None)
+    # 历史里的 tool 角色 / assistant.tool_calls 一并转成文本，避免上游要求带 tools 才接受
+    converted: list[dict] = []
+    for m in body.get("messages") or []:
+        if not isinstance(m, dict):
+            converted.append(m)
+            continue
+        role = str(m.get("role") or "")
+        if role == "tool":
+            converted.append({
+                "role": "user",
+                "content": "[工具执行结果 %s]\n%s" % (
+                    str(m.get("name") or m.get("tool_call_id") or ""),
+                    m.get("content") or ""),
+            })
+        elif role == "assistant" and m.get("tool_calls"):
+            parts = []
+            for tc in m.get("tool_calls") or []:
+                fn = (tc or {}).get("function") or {}
+                parts.append(json.dumps({
+                    "name": fn.get("name") or "",
+                    "arguments": json.loads(fn["arguments"])
+                    if isinstance(fn.get("arguments"), str) and fn["arguments"].strip().startswith(("{", "["))
+                    else fn.get("arguments", {}),
+                }, ensure_ascii=False))
+            pre = m.get("content") or ""
+            txt = "\n".join(parts)
+            nm = {k: v for k, v in m.items() if k not in ("tool_calls", "content")}
+            nm["content"] = (str(pre) + "\n" if pre else "") + "".join(
+                "<tool_call>" + p + "</tool_call>\n" for p in parts)
+            converted.append(nm)
+        else:
+            converted.append(m)
+    spec = json.dumps(tools, ensure_ascii=False)
+    instr = (
+        "\n\n[系统工具调用协议]\n你可以调用以下工具。需要调用工具时，只输出一个或多个 "
+        "<tool_call>{\"name\": \"工具名\", \"arguments\": {参数JSON}}</tool_call> 标签，"
+        "不要输出多余解释；不需要调用工具时正常回答。\n可用工具列表：\n" + spec
+    )
+    # 附加到最后一条 user 消息尾部，避免新造 system 触发角色问题
+    idx_last_user = -1
+    for i, m in enumerate(converted):
+        if isinstance(m, dict) and m.get("role") == "user":
+            idx_last_user = i
+    if idx_last_user >= 0:
+        m = dict(converted[idx_last_user])
+        c = m.get("content")
+        if isinstance(c, str):
+            m["content"] = c + instr
+        elif isinstance(c, list):
+            m["content"] = list(c) + [{"type": "text", "text": instr}]
+        else:
+            m["content"] = instr
+        converted[idx_last_user] = m
+    else:
+        converted.append({"role": "user", "content": instr.strip()})
+    body["messages"] = converted
+    body["_text_tool_fallback"] = True
+
+
+def _extract_text_tool_calls(text: str) -> tuple[str, list[dict]]:
+    """从模型正文里解析 `<tool_call>` 标签，返回 (去掉标签的正文, tool_calls 列表)。"""
+    calls: list[dict] = []
+    if not text or "<tool_call>" not in text:
+        return text or "", calls
+    rest = text
+    # 兼容 ```json 包裹但未闭合 </tool_call> 或裸 JSON 片段
+    matches = list(_TOOL_CALL_RE.finditer(text))
+    if not matches:
+        # 兜底：尝试找 <tool_call> 后到末尾/下一个标签的 JSON 对象
+        for m in re.finditer(r"<tool_call>(.*?)(?=<tool_call>|$)", text, re.S):
+            raw = m.group(1).strip().strip("`").strip()
+            try:
+                obj = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                continue
+            matches.append(_FakeSpan(m.group(0), obj))  # type: ignore[arg-type]
+            break
+    for m in matches:
+        raw = m.group(1) if hasattr(m, "group") and not isinstance(m, tuple) else m[1]
+        if isinstance(raw, dict):
+            obj = raw
+        else:
+            try:
+                obj = json.loads(raw)
+            except Exception:  # noqa: BLE001
+                continue
+        if not isinstance(obj, dict) or not obj.get("name"):
+            continue
+        args = obj.get("arguments", obj.get("parameters", {}))
+        if not isinstance(args, str):
+            args = json.dumps(args, ensure_ascii=False)
+        calls.append({
+            "id": "call_" + uuid.uuid4().hex[:24],
+            "type": "function",
+            "function": {"name": str(obj["name"]), "arguments": args},
+        })
+        rest = rest.replace(m.group(0), "", 1)
+    return rest.strip(), calls
+
+
+class _FakeSpan:
+    def __init__(self, full: str, obj: dict):
+        self._full = full
+        self._obj = obj
+
+    def group(self, idx: int):
+        return self._full if idx == 0 else self._obj
+
+
+def _convert_nonstream_text_tools(resp: dict) -> dict:
+    """把非流式响应里的 `<tool_call>` 正文转回标准 `message.tool_calls`。"""
+    out = dict(resp)
+    choices = []
+    for ch in out.get("choices") or []:
+        if not isinstance(ch, dict):
+            choices.append(ch)
+            continue
+        nch = dict(ch)
+        msg = dict(nch.get("message") or {})
+        content = msg.get("content") or ""
+        clean_text, calls = _extract_text_tool_calls(str(content))
+        if calls:
+            msg["content"] = clean_text or None
+            msg["tool_calls"] = calls
+            nch["finish_reason"] = "tool_calls"
+        nch["message"] = msg
+        choices.append(nch)
+    out["choices"] = choices
+    return out
+
+
 
 PATHS = frozenset({
     "/v1/chat/completions",
@@ -353,8 +669,8 @@ def _fail_mapped(exc: client.UpstreamError, *,
                 "code": "content_blocked",
                 "message": (
                     "上游内容风控拦截：请求被腾讯上游以 4100406 拒绝"
-                    "（与你的 API Key、Marvis 账号都无关，换号也没用）。"
-                    "网关已把 system/developer 消息降级为 user 承载并对齐官方身份首行；"
+                    "。网关已将 system 角色转为 user 承载（保留系统提示词原首行），"
+                    "并在带工具时自动避开「工具请求被风控」的账号；"
                     "若仍被拦，请把原始请求体发维护者排查。"
                     + ("上游原文：%s" % detail[:300] if detail else "")),
                 "upstream_account": False}},
@@ -2040,27 +2356,20 @@ def _prepare_body(body: dict, slot: str) -> dict:
     _clamp_max_tokens(out)
     messages = out.get("messages")
     if isinstance(messages, list):
-        # 先做角色 / content 形态归一，再做内容风控改写。
-        #
-        # 顺序不能反：`developer` + 数组 content 会被上游判 400，而改写函数
-        # 只处理字符串 content —— 先归一才能保证该改的都改到。
+        # 先做角色 / content 形态归一，再把 system/developer 转成 user（正文原样保留），
+        # 最后做内容风控改写（此时已无 system 角色，正文逐字透传、不改首行）。
         messages, roles_changed = _normalize_roles(messages)
         if roles_changed:
             logger.debug("Marvis 消息归一 | developer->system / content 压平")
+        messages, sys_converted = _system_to_user_preserve_text(messages)
+        if sys_converted:
+            logger.info("Marvis system 角色转为 user（正文与首行原样保留）| count=%d", sys_converted)
         out["messages"], hits = _sanitize_messages(messages)
         if hits:
             # 只记命中条数，**不记原文**：system 里可能带用户的 prompt / 路径 / 密钥。
             logger.info("Marvis 内容风控指纹改写 | rules_hit=%d", hits)
-    # 顶层 `system` 字段（Anthropic 形态）不在 messages 里，单独过一遍 ——
-    # 同一句触发串换个承载字段就能绕过上面那段改写。
-    system_hits = _sanitize_top_level_system(out)
-    if system_hits:
-        logger.info("Marvis 内容风控指纹改写（顶层 system）| rules_hit=%d", system_hits)
-    # 2026-12-28 上游协议变化：messages[] 里的 system / developer 消息只要正文
-    # 不以上游官方 Marvis 系统提示词开头，就会整条 403 4100406（与内容无关，
-    # 改首行 `You are`→`You're` 无效）。处理：把 system/developer 降级为 user，
-    # 并在第一条系统消息正文前补官方身份首行；用户原有人设与规则原样保留。
-    out = _demote_system_messages(out)
+    # 顶层 `system` 字段搬进 messages（转为 user，正文原样保留）。
+    out = _top_level_system_to_user(out)
     if "response_format" in out:
         shape, note = _normalize_response_format(out["response_format"])
         if note:
@@ -2076,43 +2385,39 @@ def _prepare_body(body: dict, slot: str) -> dict:
     return out
 
 
-OFFICIAL_FIRST_LINE = "You are Marvis, Tencent's AI assistant."
+def _system_to_user_preserve_text(messages: list) -> tuple[list, int]:
+    """把 `role=system` / `role=developer` 转成 `role=user`，**正文逐字不动**。
 
-
-def _demote_system_messages(body: dict) -> dict:
-    """system / developer 消息降级为 user，首条补官方身份首行；顶层 system 搬进 messages。
-
-    2026-12-28 直连实测：
-      · `role=system`/`developer` 且正文不以官方 Marvis 系统提示词开头 → 403 4100406；
-        短句、`You're` 改写、加 `#` 前缀都不行。
-      · 同样的正文改成 `role=user` 并补官方首行 `You are Marvis, Tencent's AI assistant.`
-        → 200，且模型遵守后续追加的人设（Mirai / 宝宝）。
-      · 顶层 `system` 字段上游不读，必须搬进 messages。
+    2026-12-30 直连上游复测结论（账号 591 / 622 等干净账号）：
+      · 上游现在对 `role=system` / `developer` **一律**回 403 4100406（哪怕首行就是
+        `You are Marvis, Tencent's AI assistant.` 也一样被拦）。
+      · 但同样正文放到 `role=user` 下，**首行原样 `You are a coding agent...`、甚至
+        `You are Claude Code...` 等黑名单句也全部 200 放行** —— 上游的黑名单首行
+        检测只作用于 system 角色。
+      · 因此不需要降级改 `You're`、更不需要在开头硬塞 `You are Marvis...` 假首行；
+        保留用户系统提示词首行原文即可（避免破甲 / 人设首行被网关篡改）。
     """
-    out = dict(body)
-    messages = out.get("messages")
-    if messages is None:
-        messages = []
     if not isinstance(messages, list):
-        return out
-    changed = False
-    demoted: list = []
+        return messages, 0
+    out = []
+    count = 0
     for message in messages:
-        if (isinstance(message, dict)
-                and str(message.get("role") or "") in ("system", "developer")):
+        if isinstance(message, dict) and str(message.get("role") or "") in ("system", "developer"):
             content = message.get("content")
             if isinstance(content, list):
                 flat = _flatten_content(content)
                 if flat is not None:
                     content = flat
-            if isinstance(content, str):
-                if not content.startswith(OFFICIAL_FIRST_LINE):
-                    content = OFFICIAL_FIRST_LINE + "\n\n" + content
-            demoted.append(dict(message, role="user", content=content))
-            changed = True
+            out.append(dict(message, role="user", content=content))
+            count += 1
         else:
-            demoted.append(message)
-    messages = demoted
+            out.append(message)
+    return (out if count else messages), count
+
+
+def _top_level_system_to_user(body: dict) -> dict:
+    """顶层 `system` 字段（Anthropic 形态）搬进 messages 首条 user，正文原样保留。"""
+    out = dict(body)
     top = out.pop("system", None)
     if isinstance(top, str) and top:
         top_text = top
@@ -2127,13 +2432,20 @@ def _demote_system_messages(body: dict) -> dict:
         if top is not None:
             out["system"] = top
     if top_text:
-        if not top_text.startswith(OFFICIAL_FIRST_LINE):
-            top_text = OFFICIAL_FIRST_LINE + "\n\n" + top_text
-        messages = [{"role": "user", "content": top_text}] + messages
-        changed = True
-    if changed:
-        out["messages"] = messages
+        messages = out.get("messages")
+        if not isinstance(messages, list):
+            messages = []
+        out["messages"] = [{"role": "user", "content": top_text}] + messages
     return out
+
+
+# 保留别名兼容外部引用；内部已不再调用。
+def _demote_system_messages(body: dict) -> dict:
+    out, _ = _system_to_user_preserve_text(body.get("messages") or [])
+    res = dict(body)
+    if isinstance(body.get("messages"), list):
+        res["messages"] = out
+    return _top_level_system_to_user(res)
 
 
 def _is_param_error(exc: client.UpstreamError) -> bool:
@@ -2643,7 +2955,10 @@ def _encode_body(body: dict) -> bytes:
     不该被记成账号失败，也不该换号重试（换号要分配同一块内存）。
     """
     try:
-        return json.dumps(body, ensure_ascii=False).encode("utf-8")
+        payload = body
+        if "_text_tool_fallback" in body:
+            payload = {k: v for k, v in body.items() if not k.startswith("_")}
+        return json.dumps(payload, ensure_ascii=False).encode("utf-8")
     except Exception as exc:  # noqa: BLE001
         if not resource_guard.is_resource_error(exc):
             raise
@@ -2799,6 +3114,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     # 一条请求既可能字段不被认（3000101），也可能这次路由到的后端装不下
     # （措辞类超限，见 `_CONTEXT_OVERFLOW_WORDS`；3000100 是额度族，不在此列）。
     ctx_retries = 0
+    tools_switch_count = 0
+    pending_tools_fallback = False
     # 「这条请求的 max_tokens 是否已经被降级」—— **请求级**，不是账号级：
     # 降级值是就地写进 body 的，换号后仍然生效，所以日志里的 degraded 必须
     # 反映整条请求的状态，否则第二个号会同时打出「max_tokens=32768」和
@@ -2810,6 +3127,14 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
     body_payload: bytes | None = None
     while attempts < MAX_ATTEMPTS:
         attempts += 1
+        if pending_tools_fallback and body.get("tools"):
+            logger.warning("Marvis 执行文本工具兜底（去 tools 字段重发，输出将还原为标准 tool_calls）")
+            _apply_text_tool_fallback(body)
+            body_payload = None
+            exclude.clear()
+            pending_tools_fallback = False
+            attempts = max(0, attempts - 1)
+            continue
         # `min_balance=0` = 只要余额 > 0 的号。
         #
         # Marvis 是令牌钱包制：额度用完的号凭证**是好的**，但每次调用都会被上游
@@ -2829,10 +3154,38 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                 params = {}
             if "sticky_key" in params:
                 sticky_kwargs["sticky_key"] = sticky_key
+        select_exclude = set(exclude)
+        has_tools_payload = bool(body.get("tools"))
+        tools_limited: set[int] = set()
+        if has_tools_payload:
+            select_exclude |= _tools_blocked_accounts(db)
+            # 单号带工具请求限速：让工具流量在池内摊开，别把一张票打满
+            # （那是 4100406 最常见的形状）。普通对话不经过这里。
+            tools_limited = _tools_rate_limited()
         account = shared.select_account(
             db, storage=STORAGE, realm=realm, key=key,
-            model=model, exclude_ids=exclude, min_balance=0,
+            model=model,
+            exclude_ids=(select_exclude | tools_limited) if tools_limited else select_exclude,
+            min_balance=0,
             **sticky_kwargs)
+        if account is None and tools_limited:
+            # 全池都触及单号上限：放开限速重选一次。宁可某张票多担一点，
+            # 也不能把带 tools 的请求直接卡死。
+            logger.debug("Marvis 带 tools 全池触及单号限速（%d 个），放开重选",
+                         len(tools_limited))
+            account = shared.select_account(
+                db, storage=STORAGE, realm=realm, key=key,
+                model=model, exclude_ids=select_exclude, min_balance=0,
+                **sticky_kwargs)
+        if account is None and has_tools_payload and not body.get("_text_tool_fallback"):
+            # 号池里可选的号全都在「带 tools 被 4100406」冷却表里（或本轮全被 exclude）：
+            # 不把 4100406 甩给客户端，立即降级为「去 tools 走 <tool_call> 文本协议」，
+            # 放开 exclude 里的工具风控号去重发（这些号不带 tools 是正常的）。
+            logger.warning(
+                "Marvis 无可用干净工具账号（冷却中 %d 个），自动降级为文本工具兜底（去 tools 字段）",
+                len(_tools_blocked_accounts(db)))
+            pending_tools_fallback = True
+            continue
         if account is None:
             break
         if not shared.lease(account):
@@ -2878,6 +3231,10 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                         # 都保不住，多号部署下尤其明显。非流式在下面绑一次，
                         # 这里是对称补齐。
                         _bind_sticky(sticky_key, account)
+                        # 记一发带工具请求（单号限速窗口用；不带 tools 的
+                        # 请求不进这个计数，普通对话的粘性完全不受影响）。
+                        if has_tools_payload:
+                            _note_tools_call(account.id)
                         return resp, account, started
                     extra = ({"raw_body": body_payload}
                              if _accepts_kwarg(client.chat_completions, "raw_body")
@@ -2897,6 +3254,8 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     # 只有**成功**才写绑定：失败号不该被这个会话粘住，
                     # 下一次还要照常重试它。
                     _bind_sticky(sticky_key, account)
+                    if has_tools_payload:
+                        _note_tools_call(account.id)
                     return result, account, started
                 except client.UpstreamError as exc:
                     # 失败画像：**每一次**上游失败都留痕，包括即将被降级重试的
@@ -2988,14 +3347,37 @@ def _attempt(db, request, key, body: dict, realm: str, *, stream: bool):
                     "与账号无关）| acc=%s | %s",
                     account.id, (exc.detail or exc.message or "")[:200])
                 break
-            # 内容风控（4100406）：**请求正文**命中上游黑名单。
-            # 换号毫无用处 —— 同一个号、别的号都拦这条提示词；而且换号会把
-            # 好号一个个写成「有错误记录」，用户会以为号坏了。
-            # 所以：不 note_failure、不进 exclude、立刻停。
+            # 内容风控（4100406）：
+            #   · 带 tools 命中：实测存在「该账号一发 tools 就被 4100406」的账号级
+            #     风控，换干净账号立刻 200。给当前号记入 _TOOLS_CONTENT_BLOCK_UNTIL
+            #     并加入本次 exclude，换号重试（保留 tools，不动系统提示词）。
+            #     不 note_failure（避免把整个号判死冷却，它不带 tools 仍健康）；
+            #     attempts 不计入普通 3 次换号上限，单独设 12 次硬顶防止死循环。
+            #   · 不带 tools 命中：请求正文命中黑名单，换号无用，立刻停。
             if exc.kind == "content_block":
                 last_error = exc
+                if body.get("tools"):
+                    if tools_switch_count < 12:
+                        tools_switch_count += 1
+                        _mark_tools_blocked(db, account.id)
+                        exclude.add(account.id)
+                        logger.warning(
+                            "Marvis 带 tools 被 4100406（账号级工具风控），标记 %.0f 分钟并换号重试（保留 tools）| acc=%s",
+                            TOOLS_CONTENT_BLOCK_COOLDOWN_S / 60, account.id)
+                        # 外层 while 顶部的 attempts += 1 还会加一次，这里抵消掉，
+                        # 不让「挑干净号」消耗普通 3 次换号预算。
+                        attempts -= 1
+                        continue
+                    # 连换 12 个号仍全部撞 4100406：判定号池无干净工具号，
+                    # 同号/全池放开走文本工具兜底，不把 4100406 报错抛给客户端。
+                    logger.warning(
+                        "Marvis 换号 12 次仍撞 tools 4100406，切换文本工具兜底（去 tools 字段）")
+                    _mark_tools_blocked(db, account.id)
+                    last_error = None
+                    pending_tools_fallback = True
+                    continue
                 logger.warning(
-                    "Marvis 内容风控拦截（换号无效，不记账号失败）| acc=%s | %s",
+                    "Marvis 内容风控拦截（非 tools 触发或候选号已试尽，不记账号失败）| acc=%s | %s",
                     account.id, (exc.detail or exc.message or "")[:200])
                 break
             # ① 3000100（额度族）：同号降级已经在上面用掉了，仍失败 ⇒
@@ -3746,6 +4128,7 @@ async def chat_completions(request: Request):
     except client.UpstreamError as exc:
         return _fail(exc)
 
+    text_tools_mode = bool(upstream_body.pop("_text_tool_fallback", False))
     if not wants_stream:
         usage = _usage_of(resp)
         # 非流式同样可能是「HTTP 200 + 错误体」：`_classify()` 只能按状态码判，
@@ -3761,7 +4144,7 @@ async def chat_completions(request: Request):
         await _bill_async(key, account, billed_model, usage, request=request,
                           started=started,
                           error=("upstream_business" if nonstream_error else ""))
-        return JSONResponse(resp)
+        return JSONResponse(_convert_nonstream_text_tools(resp) if text_tools_mode else resp)
 
     async def generator():
         stats = {"ttfb_ms": 0, "total_ms": 0}
@@ -3771,18 +4154,72 @@ async def chat_completions(request: Request):
         began = time.perf_counter()
         pending = b""
         try:
-            async for chunk in _iter_upstream(resp):
-                if first_at is None:
-                    first_at = time.perf_counter()
-                    # 亚毫秒首块取整会得到 0，而 0 在 `_bill` 里表示「没测到」，
-                    # 会被兜底成整条流的 latency —— 等于把 4ms 的 TTFB 记成
-                    # 800ms。下限钉在 1。
-                    stats["ttfb_ms"] = max(1, int((first_at - started) * 1000))
-                # 只读旁路：解析 usage / finish_reason / 流内错误。
-                # **转发的字节一个都不改**，只记账与收尾需要这些信息。
-                pending = _scan_stream(pending, chunk, state)
-                # 下游协议中继遇到错误会立即关闭本迭代器，先扫描才能保留失败状态。
-                yield chunk
+            if text_tools_mode:
+                # 文本工具兜底模式：收集上游文本流，把 `<tool_call>` 还原成标准 tool_calls 帧
+                text_parts: list[str] = []
+                async for chunk in _iter_upstream(resp):
+                    if first_at is None:
+                        first_at = time.perf_counter()
+                        stats["ttfb_ms"] = max(1, int((first_at - started) * 1000))
+                    pending = _scan_stream(pending, chunk, state)
+                    for line in chunk.decode("utf-8", "replace").splitlines():
+                        line = line.strip()
+                        if not line.startswith("data:"):
+                            continue
+                        payload = line[5:].strip()
+                        if payload == "[DONE]":
+                            continue
+                        try:
+                            obj = json.loads(payload)
+                        except Exception:  # noqa: BLE001
+                            continue
+                        for ch in obj.get("choices") or []:
+                            c = (ch.get("delta") or {}).get("content")
+                            if c:
+                                text_parts.append(str(c))
+                full_text = "".join(text_parts)
+                clean_text, calls = _extract_text_tool_calls(full_text)
+                rid = str(state.get("id") or ("chatcmpl-" + uuid.uuid4().hex[:24]))
+                created = int(time.time())
+
+                def _frame(delta_obj: dict, finish: str | None = None) -> bytes:
+                    d = {"id": rid, "object": "chat.completion.chunk", "created": created,
+                         "model": billed_model,
+                         "choices": [{"index": 0, "delta": delta_obj, "finish_reason": finish}]}
+                    return ("data: " + json.dumps(d, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+                if calls:
+                    yield _frame({"role": "assistant", "content": clean_text or None})
+                    for idx, tc in enumerate(calls):
+                        yield _frame({"tool_calls": [{
+                            "index": idx, "id": tc["id"], "type": "function",
+                            "function": {"name": tc["function"]["name"], "arguments": ""},
+                        }]})
+                        yield _frame({"tool_calls": [{
+                            "index": idx,
+                            "function": {"arguments": tc["function"]["arguments"]},
+                        }]})
+                    state["finish"] = True
+                    yield _frame({}, "tool_calls")
+                else:
+                    yield _frame({"role": "assistant", "content": clean_text})
+                    state["finish"] = True
+                    yield _frame({}, "stop")
+                yield b"data: [DONE]\n\n"
+                state["done"] = True
+            else:
+                async for chunk in _iter_upstream(resp):
+                    if first_at is None:
+                        first_at = time.perf_counter()
+                        # 亚毫秒首块取整会得到 0，而 0 在 `_bill` 里表示「没测到」，
+                        # 会被兜底成整条流的 latency —— 等于把 4ms 的 TTFB 记成
+                        # 800ms。下限钉在 1。
+                        stats["ttfb_ms"] = max(1, int((first_at - started) * 1000))
+                    # 只读旁路：解析 usage / finish_reason / 流内错误。
+                    # **转发的字节一个都不改**，只记账与收尾需要这些信息。
+                    pending = _scan_stream(pending, chunk, state)
+                    # 下游协议中继遇到错误会立即关闭本迭代器，先扫描才能保留失败状态。
+                    yield chunk
             # EOF：最后一段可能没带换行（裸 `data: [DONE]`），`_scan_stream`
             # 只缓存不成行的尾巴、不判读 —— 补一个分隔符再扫一遍，否则 `done`
             # 认不出来：白白多补一帧终止帧，还会和 `[DONE]` 粘成一行。

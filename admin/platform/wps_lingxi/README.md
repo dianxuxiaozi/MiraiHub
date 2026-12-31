@@ -37,8 +37,12 @@
   * UA 是 `Lingxi Claw/<版本> Chrome/144… Electron/40.8.2`，不是浏览器 UA。
   * 仍然缺 `x-kso-device-code` / `-report-code` / `-signature`（原生 SDK 签名），
     见 [`docs/wps-lingxi-1.3.52-diff.md`](../../../docs/wps-lingxi-1.3.52-diff.md)。
-* 计费按 **run**：一个 run 内多次调用只扣一次智点，所以「会话 + run」按
-  「Cookie × 模型」缓存 1 小时（**不滑动续期**）。
+* 计费按 **run**，而 run 是**一次任务**：一轮生成跑完，这个 run 就封了 ——
+  在同一个 run 上再发 `agent-runtime/chat/completions` 上游会回
+  `409 {"code":"ResourceConflict","message":"资源已存在"}`（2026-12-31 实测）。
+  所以每个请求都 `client.take_run()` 领自己的 run，取走即作废；
+  **会话**仍按账号缓存 24 小时（多个 run 共用，历史里只留一个空任务）。
+  万一还是撞上 409，gateway 当「run 失效」重建一次再试，不换号、不计号错误。
 
 ### 设备轮换：绑死，出问题才换
 
@@ -190,7 +194,10 @@ GET  /api/wps-lingxi/usage?days=30        用量
 * **一次性任务不自动做动作**：专家模式 / 建群那种要靠真实对话翻转状态，
   本轮只领已经 `claimable` 的，其余在返回值里如实列出 `one_time_skipped`。
 * **单号并发**：上游 `magpie.maxConcurrency=4` 只是宿主声明，
-  插件内部没有并发控制；本实现在进程内按 run 复用，但没有做 single-flight，
-  同一账号高并发时仍可能各建一个 run（多扣智点）。
+  插件内部没有并发控制；run 既然不能复用（见上），同一账号并发 N 个请求
+  就是 N 个 run、N 份智点，没有 single-flight 合并。
+* **409 `ResourceConflict`**：只在「一个 run 被用了两次」时出现。本实现已把
+  run 改成一次性领取 + 冲突自愈；再看到这条错误说明上游语义又变了，
+  先跑 `.tmp/wps409_probe*.py` 那套对照再改。
 * **macOS 客户端扫描**依赖 `value` 列明文；若该客户端版本启用了 OSCrypt，
   会走 Windows 同一套解密路径（需要 `cryptography`）。
