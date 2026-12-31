@@ -1025,6 +1025,103 @@ def _bootstrap_runners() -> None:
 _KEEPALIVE_DEAD_THRESHOLD = 3
 
 
+# ---------------------------------------------------------------------------
+# 保活轮换门控（issue #225）：KEEPALIVE_ROTATE_MIN_HOURS
+# ---------------------------------------------------------------------------
+
+def _keepalive_min_rotate_seconds() -> float:
+    try:
+        hours = float(getattr(settings, "KEEPALIVE_ROTATE_MIN_HOURS", 12) or 0)
+    except (TypeError, ValueError):
+        hours = 12.0
+    return max(0.0, hours) * 3600.0
+
+
+def _token_issued_at(auth_json: str) -> float:
+    """凭证的签发时间（秒）：优先 `auth.lastRefreshTime`，回落 JWT `iat`。"""
+    try:
+        doc = json.loads(auth_json or "{}")
+        auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else doc
+        raw_ms = float(auth.get("lastRefreshTime") or 0)
+        if raw_ms > 0:
+            return raw_ms / 1000.0 if raw_ms > 1e11 else raw_ms
+    except (TypeError, ValueError, AttributeError):
+        pass
+    try:
+        from admin.platform.workbuddy.core.wb_login import _token_claims
+
+        iat = float(_token_claims(auth_json).get("iat") or 0)
+        if iat > 0:
+            return iat
+    except Exception:  # noqa: BLE001
+        pass
+    return 0.0
+
+
+def _should_rotate_refresh_token(db, account, auth_json: str, *,
+                                 min_seconds: float | None = None,
+                                 now: float | None = None) -> bool:
+    """排程保活是否允许在这一轮真轮换 refreshToken（issue #225）。
+
+    * AT 已经过期 / 剩余寿命未知 → 必须允许刷（否则号直接掉线）；
+    * 距上次轮换（`lastRefreshTime` 或 JWT `iat`，再回落持久化的最近轮换记录）
+      不足 `KEEPALIVE_ROTATE_MIN_HOURS` → False，本轮只做只读探活；
+    * 时间戳完全缺失且 AT 未过期 → 结合持久化轮换记录兜底。
+    """
+    from admin.accounts import credential_refresh as cr
+    from admin.models import SystemSetting
+
+    if min_seconds is None:
+        min_seconds = _keepalive_min_rotate_seconds()
+    if min_seconds <= 0:
+        return True
+    moment = time.time() if now is None else float(now)
+    if cr.access_token_expired(auth_json, 0.0):
+        return True
+    issued = _token_issued_at(auth_json)
+    if issued > 0 and (moment - issued) < min_seconds:
+        return False
+    # 兜底记录：`keepalive:rotated:<account_id>`，防 opaque token 没有 iat。
+    try:
+        row = db.get(SystemSetting, f"keepalive:rotated:{int(getattr(account, 'id', 0) or 0)}")
+        last_mark = float(row.value) if row is not None and row.value else 0.0
+    except Exception:  # noqa: BLE001
+        last_mark = 0.0
+    if issued <= 0 and last_mark <= 0:
+        # 取不到签发时间、也没有轮换记录：交给 AT 剩余寿命窗口决定，
+        # 这里不额外拦截（`_should_rotate` 只在窗口内调用）。
+        return True
+    last_at = max(issued, last_mark)
+    return (moment - last_at) >= min_seconds
+
+
+def _mark_refresh_rotated(db, account, auth_json: str, *, now: float | None = None) -> None:
+    from admin.models import SystemSetting
+
+    stamp = str(time.time() if now is None else float(now))
+    key = f"keepalive:rotated:{int(getattr(account, 'id', 0) or 0)}"
+    try:
+        row = db.get(SystemSetting, key)
+        if row is None:
+            row = SystemSetting(key=key, value=stamp)
+            db.add(row)
+        else:
+            row.value = stamp
+        db.commit()
+    except Exception:  # noqa: BLE001 - 记录失败不影响主流程
+        _logger.debug("记录保活轮换时间失败 account=%s", getattr(account, "id", None), exc_info=True)
+
+
+def _probe_keepalive_readonly(db, account, auth_json: str):
+    """未到轮换地板时的只读探活（绝不刷新 / 绝不改凭证）。
+
+    独立成函数便于单测替换（`monkeypatch`）。
+    """
+    from admin.accounts import credential_refresh as cr
+
+    return cr.probe_session_readonly(db, account)
+
+
 #: 刷新/鉴权返回里代表「服务端会话已被删除」的标记 —— OAuth 标准语义，属**终态**。
 #: 与文案式的 12153 抖动区分开：命中这些就没有重试价值，应立即禁用并提示重登。
 
@@ -1216,9 +1313,78 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                 # **不落库**的刷新（把上游轮换出的新 RT 扔掉，下一次刷新必撞
                 # `invalid_grant: refresh token revoked`），已随 `_trusted_token_probe`
                 # 一起去掉。
-                outcome = credential_refresh.refresh_credentials(
+                # ---- 轮换门控（issue #225）：KEEPALIVE_ROTATE_MIN_HOURS ----
+                # 即便 AT 落在 `KEEPALIVE_REFRESH_WINDOW_HOURS`（默认 720h，比 token
+                # 寿命还长）窗口内，也不代表每 4 小时一轮都该真去轮换 refreshToken。
+                # 距上次轮换不足 `KEEPALIVE_ROTATE_MIN_HOURS`（默认 12h）时只做
+                # **只读探活**：不刷新、不改凭证、不碰 RT。手动保活不受此门控限制。
+                current_auth = a.auth_json or ""
+                gate_outcome = None
+                if not manual_run and not _should_rotate_refresh_token(
+                        db, a, current_auth):
+                    gate_outcome = _probe_keepalive_readonly(db, a, current_auth)
+                    # 只读探活判 inconclusive（例如当前 AT 已过期的边界抖动），
+                    # 而本地判断 AT 已过期时，仍允许走正常刷新链把号救回来。
+                    if (gate_outcome.verdict == credential_refresh.VERDICT_INCONCLUSIVE
+                            and credential_refresh.access_token_expired(current_auth, 0.0)):
+                        gate_outcome = None
+                    elif (gate_outcome.verdict == credential_refresh.VERDICT_DEAD
+                          and credential_refresh.access_token_expired(current_auth, 0.0)):
+                        # 只读探针打的是业务端点（billing/meter），返回 401 也可能是
+                        # 边缘节点或风控单独拦该路径；只有 refresh 端点判 dead 才是
+                        # 权威判词（与 refresh 保护链一致）。AT 已过期时放给 refresh 求证。
+                        gate_outcome = None
+
+                outcome = gate_outcome or credential_refresh.refresh_credentials(
                     db, a, force=manual_run,
                     within_seconds=window_hours * 3600.0)
+                if gate_outcome is not None:
+                    protected = maintenance._reason(a) in ("waf", "account_cooling")
+                    if outcome.verdict == credential_refresh.VERDICT_ALIVE:
+                        ok += 1
+                        if a.session_dead_fails:
+                            a.session_dead_fails = 0
+                        if not protected:
+                            a.last_err_at = None
+                            a.last_err_msg = ""
+                            a.last_upstream_error = ""
+                        db.commit()
+                        _trace_keepalive(trace, a, "probe_only")
+                        continue
+                    if outcome.verdict == credential_refresh.VERDICT_INCONCLUSIVE:
+                        failed += 1
+                        a.last_err_at = datetime.utcnow()
+                        a.last_err_msg = (
+                            f"保活只读探活未取得判词（不计死）：{outcome.error[:120]}"
+                        )[:255]
+                        db.commit()
+                        _trace_keepalive(trace, a, "probe_inconclusive",
+                                         outcome.error[:120])
+                        if len(errors) < 5:
+                            errors.append(f"#{a.id}: 保活只读探活未取得判词（不计死）")
+                        continue
+                    # outcome.verdict == DEAD：只读探活拿到明确吊销信号。
+                    # 若 AT 尚未过期，仍保守先做一次 refresh 求证（与对话侧 401 同口径），
+                    # 避免把单个业务端点的拦截当成整号判死。
+                    outcome = credential_refresh.refresh_credentials(
+                        db, a, force=True)
+                    if outcome.alive:
+                        # 证伪了只读探针的 dead：本次 AT 有效，但既然真刷了就记录轮换时间。
+                        if outcome.rotated:
+                            _mark_refresh_rotated(db, a, outcome.auth_json or a.auth_json)
+                        ok += 1
+                        if outcome.rotated:
+                            refreshed += 1
+                        if a.session_dead_fails:
+                            a.session_dead_fails = 0
+                        if maintenance._reason(a) not in ("waf", "account_cooling"):
+                            a.last_err_at = None
+                            a.last_err_msg = ""
+                            a.last_upstream_error = ""
+                        db.commit()
+                        _trace_keepalive(
+                            trace, a, "rotated" if outcome.rotated else "unchanged")
+                        continue
                 # 冷却 / 风控保护的是业务调用，凭证续期与它无关：不清也不延长。
                 protected = maintenance._reason(a) in ("waf", "account_cooling")
 
@@ -1226,6 +1392,7 @@ def run_keepalive_tokens(db, schedule=None) -> dict:
                     ok += 1
                     if outcome.rotated:
                         refreshed += 1
+                        _mark_refresh_rotated(db, a, outcome.auth_json or a.auth_json)
                     # 任意成功都是「session 未死」的强证据 → 清零计数（并落盘）。
                     if a.session_dead_fails:
                         a.session_dead_fails = 0

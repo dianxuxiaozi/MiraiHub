@@ -644,6 +644,104 @@ def verify_session_by_refresh(db, account, *, proxy: str = "",
     return outcome
 
 
+def probe_session_readonly(db, account, *, timeout: float = 15.0) -> RefreshOutcome:
+    """只读探活：拿当前 accessToken 直接查一次余额，**绝不刷新、绝不改凭证**。
+
+    给「保活轮换门控」里还没到轮换地板的排程轮次用：
+      * 不调 `AccountSession.fetch_balance()`（它内部走 `get_headers()` /
+        `_request_with_refresh()`，遇到 AT 临期或 401 会隐式刷新，把新轮换的
+        RT 丢在内存里不落库，下次刷新即 `refresh token revoked`）；
+      * `alive`         → 当前 AT 上游仍接受；
+      * `dead`          → 上游明确拒绝（12151/12153、Session has been revoked、
+                          invalid_token，或 `refresh_dead_kind` 命中的终态）；
+      * `inconclusive`  → 网络错 / 5xx / 429 / 无判词的普通 401 / HTML 边缘拦截，
+                          一律不喂失效计数。
+    """
+    from sqlalchemy.orm import Session as _Session
+
+    with _Session(bind=db.get_bind(), expire_on_commit=False) as ro:
+        fresh = ro.get(type(account), int(getattr(account, "id", 0) or 0))
+        auth_json = str(getattr(fresh, "auth_json", "") or getattr(account, "auth_json", "") or "")
+        enterprise_id = str(getattr(account, "enterprise_id", "") or "")
+    if not auth_json:
+        return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, error="账号凭证为空")
+    try:
+        payload = json.loads(auth_json)
+        auth = payload.get("auth") or {}
+        acct = payload.get("account") or {}
+        token = str(auth.get("accessToken") or "").strip()
+    except Exception as exc:                                   # noqa: BLE001
+        return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, auth_json=auth_json,
+                              error=f"凭证解析失败：{exc}")
+    if not token:
+        return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, auth_json=auth_json,
+                              error="凭证里没有 accessToken")
+
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Content-Type": "application/json",
+        "Authorization": "Bearer " + token,
+        "X-User-Id": str(acct.get("uid") or ""),
+        "X-Domain": str(auth.get("domain") or "www.workbuddy.cn") or "www.workbuddy.cn",
+        "User-Agent": "WorkBuddy/5.13.2",
+    }
+    ent = enterprise_id or str(acct.get("enterpriseId") or acct.get("enterprise_id") or "")
+    if ent and ent.lower() != "personal":
+        headers["X-Enterprise-Id"] = ent
+    domain = str(auth.get("domain") or "")
+    base = "https://www.codebuddy.cn" if "codebuddy.cn" in domain else "https://copilot.tencent.com"
+
+    import httpx
+
+    from admin.networking import upstream_errors
+    from admin.upstream_http import ssl_context, upstream_trust_env
+
+    body = "{}"
+    status = 0
+    try:
+        with httpx.Client(timeout=timeout, verify=ssl_context(),
+                          trust_env=upstream_trust_env()) as client:
+            r = client.post(f"{base}/v2/billing/meter/get-user-resource",
+                            headers=headers, content=body.encode("utf-8"))
+            status = int(r.status_code or 0)
+            body = r.text or ""
+    except Exception as exc:                                   # noqa: BLE001
+        return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, auth_json=auth_json,
+                              error=f"只读探活网络异常：{type(exc).__name__}: {exc}")
+
+    if status == 200:
+        try:
+            obj = json.loads(body)
+        except Exception:                                      # noqa: BLE001
+            obj = None
+        if isinstance(obj, dict) and obj.get("code") == 0:
+            return RefreshOutcome(verdict=VERDICT_ALIVE, auth_json=auth_json)
+
+    err_text = f"只读探活 HTTP {status} {body[:300]}"
+    kind = upstream_errors.refresh_dead_kind(body)
+    revoked = False
+    try:
+        from admin.upstream_auth_guard import is_explicit_token_revoked
+
+        revoked = bool(is_explicit_token_revoked(body))
+    except Exception:                                          # noqa: BLE001
+        pass
+    code = None
+    try:
+        parsed = json.loads(body)
+        if isinstance(parsed, dict):
+            code = parsed.get("code")
+    except Exception:                                          # noqa: BLE001
+        pass
+    if (revoked or code in (12151, 12153)
+            or (kind in _DEAD_KINDS and kind != "gateway401")):
+        return RefreshOutcome(verdict=VERDICT_DEAD, auth_json=auth_json,
+                              dead_kind=kind or "revoked", status=status,
+                              error=err_text)
+    return RefreshOutcome(verdict=VERDICT_INCONCLUSIVE, auth_json=auth_json,
+                          status=status, dead_kind="unknown", error=err_text)
+
+
 def persist_if_rotated(db, account_id: int, original_auth_json: str, sess) -> bool:
     """会话用完后：只要凭证变了（刷新过 / 补了设备档案）就 CAS 落库。
 

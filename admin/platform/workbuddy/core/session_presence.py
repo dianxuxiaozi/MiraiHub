@@ -39,7 +39,7 @@
 ## 开关
 
     ADMIN_WB_PRESENCE=0        完全关闭（默认 1：登录成功后上报一次）
-    ADMIN_WB_PRESENCE_LOOP=1   额外开启后台心跳线程（默认 0，避免号池无谓出站）
+    ADMIN_WB_PRESENCE_LOOP=1   额外开启后台心跳池（默认 1，对齐客户端在线心跳）
 """
 from __future__ import annotations
 
@@ -352,6 +352,193 @@ def report_after_login(credential: dict, account: dict, *,
         return {"ok": False, "error": type(exc).__name__}
 
 
+# ---------------------------------------------------------------------------
+# 后台心跳池（issue #225）：让 HeartbeatLoop / 心跳真正跑起来
+# ---------------------------------------------------------------------------
+#
+# 为什么用一个共享池线程而不是每号一个 HeartbeatLoop 线程：
+#   * 号池可能有几百个号，几百条 sleeping 线程没必要；一个 5s 一跳的调度线程
+#     按各号 `next_heartbeat_seconds` 排期即可。
+#   * `HeartbeatLoop` 类本身保留（外部可直接实例化），池线程用的是同一套
+#     `report` / `heartbeat` / `backoff_interval` / `clamp_interval` 原语与口径。
+#   * 每拍从数据库读**最新**凭证里的 accessToken：AT 被保活刷新后心跳自动跟上，
+#     不会攥着旧 token 打到上游把会话打撤。
+
+_POOL_THREAD: threading.Thread | None = None
+_POOL_STOP = threading.Event()
+_POOL_LOCK = threading.Lock()
+_POOL_STATE: dict[int, dict] = {}
+POOL_TICK_S = 5.0
+
+
+def notify_credential_reported(auth_json: str, account: dict | None = None) -> dict:
+    """导入 / 覆盖 / 手动重登拿到新凭证后，补一次 `sessions/report`。
+
+    幂等：同一 (设备指纹 + sessionState) 在本进程内只上报一次；失败不影响入库。
+    """
+    if not enabled():
+        return {"ok": False, "skipped": "disabled"}
+    try:
+        import json as _json
+
+        doc = _json.loads(auth_json or "{}")
+        auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else doc
+        acct = dict(doc.get("account") or {})
+        if isinstance(account, dict):
+            for k, v in account.items():
+                if v not in (None, ""):
+                    acct[k] = v
+        token = str(auth.get("accessToken") or "")
+        uid = str(acct.get("uid") or "")
+        return report_after_login(
+            {"accessToken": token, "domain": str(auth.get("domain") or "")},
+            acct, auth={"auth": auth, "account": acct})
+    except Exception as exc:                                   # noqa: BLE001
+        _logger.debug("wb_presence: 导入后上报异常 %s", exc)
+        return {"ok": False, "error": type(exc).__name__}
+
+
+def _active_workbuddy_accounts() -> list[tuple]:
+    from admin.db import SessionLocal
+    from admin.models import Account
+
+    db = SessionLocal()
+    try:
+        rows = (db.query(Account.id, Account.uid, Account.auth_json)
+                .filter(Account.platform == "workbuddy", Account.status == "active")
+                .all())
+        return [(int(r[0]), str(r[1] or ""), str(r[2] or "")) for r in rows]
+    finally:
+        db.close()
+
+
+def pool_tick(now: float | None = None, rows: list[tuple] | None = None) -> dict:
+    """执行一拍心跳池调度（独立成函数，便于单测直接驱动）。
+
+    `rows` 元素为 `(account_id, uid, auth_json)`；不传则从库里读 active workbuddy 号。
+    """
+    moment = time.time() if now is None else float(now)
+    endpoint = _default_endpoint()
+    if rows is None:
+        rows = _active_workbuddy_accounts()
+
+    import json as _json
+
+    seen_ids = set()
+    stats = {"reported": 0, "heartbeats": 0, "ok": 0, "failed": 0, "skipped": 0}
+    for acc_id, uid, auth_json in rows:
+        seen_ids.add(acc_id)
+        try:
+            doc = _json.loads(auth_json or "{}")
+            auth = doc.get("auth") if isinstance(doc.get("auth"), dict) else {}
+            acct = doc.get("account") if isinstance(doc.get("account"), dict) else {}
+        except Exception:                                      # noqa: BLE001
+            auth, acct = {}, {}
+        domain = str(auth.get("domain") or "")
+        full_auth = {"auth": auth, "account": acct}
+        ent_id = str(acct.get("enterpriseId") or auth.get("enterpriseId") or "")
+        sess_state = str(auth.get("sessionState") or "")
+        from admin.platform.workbuddy.core import device_id as _dev
+
+        fp = fingerprint(_dev.resolve(str(uid or acct.get("uid") or "").strip(), full_auth),
+                         _dev.name_for(str(uid or acct.get("uid") or "").strip(), full_auth),
+                         str(uid or acct.get("uid") or "").strip(), ent_id + ":" + sess_state)
+        st = _POOL_STATE.get(acc_id)
+        need_report = st is None or st.get("fp") != fp
+        # 未到心跳时刻且凭证指纹没变才跳过；凭证一换（保活刷新 / 重登 / 覆盖导入）
+        # 必须立即重新上报新设备会话，不能干等上一轮 next_heartbeat_seconds。
+        if st is not None and not need_report and st.get("next_at", 0) > moment:
+            stats["skipped"] += 1
+            continue
+        token = str(auth.get("accessToken") or "").strip()
+        real_uid = str(uid or acct.get("uid") or "").strip()
+        if not token or not real_uid:
+            _POOL_STATE.pop(acc_id, None)
+            continue
+
+        if need_report:
+            rep = report(endpoint, token, uid=real_uid, domain=domain,
+                         enterprise_id=ent_id, auth=full_auth)
+            stats["reported"] += 1
+            if rep.get("ok"):
+                stats["ok"] += 1
+            elif rep.get("status") in (404, 501):
+                _POOL_STATE[acc_id] = {
+                    "fp": fp, "failures": 0,
+                    "next_at": moment + DISABLED_RETRY_S,
+                }
+                continue
+
+        hb = heartbeat(endpoint, token, domain=domain, uid=real_uid, auth=full_auth)
+        stats["heartbeats"] += 1
+        if hb.get("ok"):
+            stats["ok"] += 1
+            next_s = int(hb.get("next_s") or DEFAULT_HEARTBEAT_S)
+            failures = 0
+        elif hb.get("disabled"):
+            next_s = DISABLED_RETRY_S
+            failures = 0
+        else:
+            prev_fail = int((st or {}).get("failures") or 0) + 1
+            failures = prev_fail
+            next_s = backoff_interval(prev_fail)
+            stats["failed"] += 1
+        _POOL_STATE[acc_id] = {"fp": fp, "failures": failures,
+                               "next_at": moment + next_s}
+    for stale_id in list(_POOL_STATE.keys()):
+        if stale_id not in seen_ids:
+            _POOL_STATE.pop(stale_id, None)
+    return stats
+
+
+def _pool_main() -> None:
+    # 启动后先给业务就绪让路（客户端 restoreDelayMs=5s 同口径）。
+    if _POOL_STOP.wait(POOL_TICK_S):
+        return
+    while not _POOL_STOP.is_set():
+        if enabled() and loop_enabled():
+            try:
+                pool_tick()
+            except Exception as exc:                           # noqa: BLE001
+                _logger.debug("wb_presence: 心跳池本轮异常 %s: %s",
+                              type(exc).__name__, exc)
+        _POOL_STOP.wait(POOL_TICK_S)
+
+
+def start_pool() -> bool:
+    """启动后台心跳池（幂等）。`ADMIN_WB_PRESENCE=0` 或 `LOOP=0` 时不启动。"""
+    global _POOL_THREAD
+    if not enabled() or not loop_enabled():
+        return False
+    with _POOL_LOCK:
+        if _POOL_THREAD is not None and _POOL_THREAD.is_alive():
+            return True
+        _POOL_STOP.clear()
+        _POOL_THREAD = threading.Thread(target=_pool_main, daemon=True,
+                                        name="wb-session-presence")
+        _POOL_THREAD.start()
+    _logger.info("wb_presence: 设备会话心跳池已启动（间隔由上游 next_heartbeat_seconds 决定）")
+    return True
+
+
+def stop_pool(timeout: float = 2.0) -> bool:
+    """停止后台心跳池（服务 shutdown 调用）。"""
+    global _POOL_THREAD
+    with _POOL_LOCK:
+        t = _POOL_THREAD
+        _POOL_STOP.set()
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=max(0.0, timeout))
+        _POOL_THREAD = None
+        _POOL_STATE.clear()
+    return True
+
+
+def pool_running() -> bool:
+    with _POOL_LOCK:
+        return _POOL_THREAD is not None and _POOL_THREAD.is_alive()
+
+
 def _default_endpoint() -> str:
     """接口主机：客户端 `productManager.getEndpoint()` = `https://copilot.tencent.com`。"""
     try:
@@ -367,5 +554,7 @@ def paths() -> Iterable[str]:
 
 
 __all__ = ["enabled", "loop_enabled", "report", "heartbeat", "report_after_login",
-           "HeartbeatLoop", "clamp_interval", "backoff_interval", "fingerprint",
-           "paths", "MIN_HEARTBEAT_S", "MAX_HEARTBEAT_S", "DEFAULT_HEARTBEAT_S"]
+           "notify_credential_reported", "start_pool", "stop_pool", "pool_running",
+           "pool_tick", "HeartbeatLoop", "clamp_interval", "backoff_interval",
+           "fingerprint", "paths", "MIN_HEARTBEAT_S", "MAX_HEARTBEAT_S",
+           "DEFAULT_HEARTBEAT_S"]

@@ -42,6 +42,20 @@ import upstream_compat
 _HTTP_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=20)
 
 
+def _trust_env() -> bool:
+    """上游 httpx 客户端是否继承环境代理（与全站 `ADMIN_UPSTREAM_TRUST_ENV` 一致）。
+
+    默认 False：直连，不读 `HTTP_PROXY`/`HTTPS_PROXY` 与 Windows 系统代理注册表，
+    避免加速器 / 抓包软件把上游请求劫走导致 TLS 校验失败。显式设
+    `ADMIN_UPSTREAM_TRUST_ENV=1` 时才开启。
+    """
+    try:
+        from admin.upstream_http import upstream_trust_env
+        return upstream_trust_env()
+    except Exception:
+        return False
+
+
 # ---------------------------------------------------------------------------
 # 循环导入守卫
 # ---------------------------------------------------------------------------
@@ -461,7 +475,7 @@ class CredentialManager:
             pass
         url = f"{BACKEND}/v2/plugin/auth/token/refresh"
         try:
-            with httpx.Client(timeout=15, limits=_HTTP_LIMITS) as c:
+            with httpx.Client(timeout=15, limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
                 r = c.post(url, headers=headers, json={})
         except Exception as e:
             raise RuntimeError(f"刷新 token 网络失败：{e}")
@@ -746,6 +760,7 @@ class CredentialManager:
         extra_headers = {}
 
         try:
+            client_options.setdefault("trust_env", _trust_env())
             with httpx.Client(timeout=timeout, limits=_HTTP_LIMITS, **client_options) as c:
                 r = self._request_with_refresh(
                     c, method, url, headers, extra=extra_headers,
@@ -781,7 +796,7 @@ class CredentialManager:
         headers = self.get_headers()
         url = f"{BACKEND}{path}"
         try:
-            with httpx.Client(timeout=15, limits=_HTTP_LIMITS) as c:
+            with httpx.Client(timeout=15, limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
                 r = self._request_with_refresh(
                     c, method, url, headers, json_body=json_body)
         except Exception as e:
@@ -971,7 +986,7 @@ class CredentialManager:
         headers = self.get_headers()
         url = f"{BACKEND}/v2/images/generations"
         try:
-            with httpx.Client(timeout=timeout, limits=_HTTP_LIMITS) as c:
+            with httpx.Client(timeout=timeout, limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
                 r = self._request_with_refresh(
                     c, "POST", url, headers, json_body=body)
         except Exception as e:
@@ -1489,7 +1504,7 @@ async def chat_completions(request: Request,
 
     # 非流式：后端只支持流式，这里把后端 SSE 聚合成单个 chat.completion 响应
     try:
-        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS) as c:
+        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
@@ -1697,7 +1712,7 @@ async def _stream_upstream(url: str, headers: dict, body: dict,
         # 原来是 timeout=None（完全不设限）：连接一旦静默死掉就永久挂住，
         # 既不报错也不归还资源。改成静默超时 —— 有数据就续期、静默到上限才判死，
         # 等价于参考实现 internal/upstream/idle.go 的空闲监控，且不设总时长。
-        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS) as c:
+        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     err = await r.aread()
@@ -1773,7 +1788,7 @@ async def _post_backend_once(url: str, headers: dict, body: dict) -> tuple[int, 
     # 这也是在消费一个 SSE 流（只是聚合成一次性字节），所以用同一套超时：
     # connect 短、read 管静默、**不设总时长**。原来的 timeout=120 会把 connect
     # 也设成 120s，遇到连不上的节点就一直挂着不换号。
-    async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS) as c:
+    async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
         async with c.stream("POST", url, headers=headers, json=body) as r:
             chunks: list[bytes] = []
             async for chunk in r.aiter_bytes():
@@ -2001,7 +2016,7 @@ async def create_message(request: Request,
 
     # 非流式：聚合后端 SSE → 组装单个 Anthropic Message 对象
     try:
-        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS) as c:
+        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
             async with c.stream("POST", url, headers=headers, json=chat_body) as r:
                 if r.status_code != 200:
                     raw = await r.aread()
@@ -2071,7 +2086,7 @@ async def _stream_anthropic(url: str, headers: dict, body: dict,
         # 原来是 timeout=None（完全不设限）：连接一旦静默死掉就永久挂住，
         # 既不报错也不归还资源。改成静默超时 —— 有数据就续期、静默到上限才判死，
         # 等价于参考实现 internal/upstream/idle.go 的空闲监控，且不设总时长。
-        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS) as c:
+        async with httpx.AsyncClient(timeout=_stream_timeout(), limits=_HTTP_LIMITS, trust_env=_trust_env()) as c:
             async with c.stream("POST", url, headers=headers, json=body) as r:
                 if r.status_code != 200:
                     err = await r.aread()

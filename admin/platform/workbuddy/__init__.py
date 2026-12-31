@@ -33,6 +33,7 @@ WorkBuddy 的内部细节。现在收进本目录，admin 只通过
 from __future__ import annotations
 
 import logging
+import json
 
 from admin.platform.gateway import AccountOps, ClientProbe, Gateway
 from admin.platform.registry import PlatformSpec
@@ -94,9 +95,33 @@ class WorkBuddyAccountOps:
         return accounts_router.import_local(_=True, db=db)
 
     def import_record(self, db, record):
-        from admin.platform.workbuddy.core import wb_login
+        # 原实现引用了 wb_login 里并不存在的 `import_record`（一调即 AttributeError）。
+        # WorkBuddy 凭证导入收口到 `admin.routers.accounts` 的验证 + 落库 + 设备上报流程。
+        from admin.models import Account
+        from admin.routers import accounts as accounts_router
 
-        return wb_login.import_record(db, record)
+        if isinstance(record, dict) and isinstance(record.get("auth_json"), str):
+            raw = accounts_router._decode_or_400(record["auth_json"])
+        else:
+            raw = json.dumps(record, ensure_ascii=False)
+        chk = accounts_router.wb_login.validate_credential(raw)
+        if not chk.ok:
+            raise ValueError(f"凭证校验失败：{chk.reason}")
+        profile, balance = accounts_router._verify_credential_live_or_400(raw)
+        existing = accounts_router._find_dup(db, raw)
+        if existing is not None:
+            accounts_router._apply_meta(existing, raw, profile=profile,
+                                        balance=balance)
+            db.commit()
+            accounts_router._report_wb_session_presence(raw, existing)
+            return existing, False
+        acc = Account(platform="workbuddy")
+        accounts_router._apply_meta(acc, raw, profile=profile, balance=balance)
+        db.add(acc)
+        db.commit()
+        db.refresh(acc)
+        accounts_router._report_wb_session_presence(raw, acc)
+        return acc, True
 
     def refresh(self, db, account_id, *, force=False):
         from admin.routers import accounts as accounts_router

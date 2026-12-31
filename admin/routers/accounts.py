@@ -339,6 +339,28 @@ def _post_login_automation(account_id: int, name: str) -> None:
         _logger.exception("提交登录后自动任务失败（不影响入库）")
 
 
+def _report_wb_session_presence(auth_json: str, account: "Account | None" = None) -> None:
+    """导入 / 覆盖凭证后补发设备会话上报（issue #225）。
+
+    此前只有官方登录换凭证的 `build_credential_from_token` 会调 `report_after_login`；
+    粘贴导入、批量导入、覆盖更新都不走那条函数，号进池后上游侧一直没有设备会话。
+    失败绝不抛异常，也不阻塞导入结果。
+    """
+    try:
+        platform = str(getattr(account, "platform", "") or "workbuddy").strip().lower()
+        if platform and platform not in ("workbuddy", "codebuddy"):
+            return
+        from admin.platform.workbuddy.core import session_presence
+
+        extra = {}
+        if account is not None:
+            extra = {"uid": str(getattr(account, "uid", "") or ""),
+                     "enterpriseId": str(getattr(account, "enterprise_id", "") or "")}
+        session_presence.notify_credential_reported(auth_json, extra)
+    except Exception:
+        _logger.debug("设备会话上报提交失败（不影响入库）", exc_info=True)
+
+
 def _existing_uid_index(db: Session) -> dict[str, Account]:
     """uid -> 已存在的账号记录（同 uid 有多条时保留 id 最小的那条）。
 
@@ -1665,6 +1687,7 @@ def add_account(body: AccountIn, request: Request = None,
         _apply_meta(dup, body.auth_json, profile=profile, balance=balance,
                     tags=getattr(body, "tags", None))
         db.commit()
+        _report_wb_session_presence(body.auth_json, dup)
         _post_login_automation(dup.id, dup.name or dup.uid)
         return {"id": dup.id, "name": dup.name, "ok": True,
                 "duplicated": True,
@@ -1675,6 +1698,7 @@ def add_account(body: AccountIn, request: Request = None,
     db.add(acc)
     db.commit()
     db.refresh(acc)
+    _report_wb_session_presence(body.auth_json, acc)
     _refresh_balance(acc, with_expiry=True)
     db.commit()
     _post_login_automation(acc.id, acc.name or acc.uid)
@@ -1716,6 +1740,7 @@ def reauthenticate_account(acc_id: int, body: AccountIn,
     profile, balance = _verify_credential_live_or_400(credential)
     acc = _reauthenticate_account(db, acc_id, credential, profile, balance)
     db.commit()
+    _report_wb_session_presence(credential, acc)
     return {"ok": True, "id": acc.id, "message": "凭证已更新，原账号 ID、排序、Key 绑定及历史记录已保留"}
 
 
@@ -2227,6 +2252,7 @@ def _batch_add_core(body: AccountBatchIn, db: Session,
                             balance=balance if verify else None,
                             tags=getattr(item, "tags", None))
                 _flush()
+                _report_wb_session_presence(raw, old)
                 _post_login_automation(old.id, old.name or old.uid)
                 skipped += 1
                 continue
@@ -2236,6 +2262,7 @@ def _batch_add_core(body: AccountBatchIn, db: Session,
             db.add(acc)
             # flush 只发 INSERT、拿回自增 id，比 refresh（多一次 SELECT）便宜得多
             db.flush()
+            _report_wb_session_presence(raw, acc)
             if uid:
                 seen[uid] = acc
             _post_login_automation(acc.id, acc.name or acc.uid)

@@ -1183,6 +1183,11 @@ async def graceful_shutdown():
     from admin import rollup
     rollup.stop_backfill_thread()
     try:
+        from admin.platform.workbuddy.core import session_presence as _wb_presence
+        _wb_presence.stop_pool(timeout=1.0)
+    except Exception:  # noqa: BLE001
+        logger.debug("停止 WorkBuddy 设备会话心跳池跳过等待", exc_info=True)
+    try:
         from admin.platform.xingchi.services import rewards as xrewards
         # 强制退出：只发取消意图并做最多 0.2s 的线程内等待；外层再兜 1s 超时，
         # 防止默认线程池被卡死的上游请求占满时 to_thread 排队把 shutdown 卡住。
@@ -1535,6 +1540,15 @@ def _startup():
         wb_login.start_gc_thread()
     except Exception:
         logger.exception("手机号登录会话回收线程启动失败（不影响其它功能）")
+
+    # WorkBuddy 设备会话心跳池（issue #225）：此前 HeartbeatLoop 只有类定义、
+    # 没有任何实例化点，sessions/heartbeat 从未真正跑过。这里在启动时拉起
+    # 进程内共享心跳池；ADMIN_WB_PRESENCE=0 / LOOP=0 时内部自动跳过。
+    try:
+        from admin.platform.workbuddy.core import session_presence as _wb_presence
+        _wb_presence.start_pool()
+    except Exception:
+        logger.exception("WorkBuddy 设备会话心跳池启动失败（不影响其它功能）")
 
     # 未配置登录凭据时给出醒目告警：此时后台登录一律 503，不会退化成空口令
     if not settings.ADMIN_USERNAME or not settings.ADMIN_PASSWORD:

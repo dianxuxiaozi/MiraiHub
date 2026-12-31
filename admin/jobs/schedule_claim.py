@@ -21,6 +21,8 @@
     已经把 next_run_at 推后）。
   * 手动执行：拿不到 = HTTP 409「任务正在执行」。
   * 执行结束（含异常）在 finally 里释放；进程崩溃时由 `expires` 兜底过期。
+    租约里额外记录 `pid` / `host`：持有者已在本机消亡（重启残留、强杀）时
+    立即回收，不再空等最长 2 小时的 TTL。
 
 ## 环境变量
 
@@ -34,6 +36,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import socket
 import time
 import uuid
 
@@ -83,6 +86,81 @@ def holder_of(value) -> dict:
     except (TypeError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
+
+
+def _pid_alive(pid: int) -> bool:
+    """同机 pid 是否仍存在。
+
+    Windows 上**不能**用 `os.kill(pid, 0)`：它不是空信号探测，而是直接调
+    `TerminateProcess` 把对方进程杀掉。这里改用只读的
+    `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess`。
+    """
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            # ERROR_ACCESS_DENIED(5)：进程存在，只是当前权限打不开它的句柄。
+            return ctypes.get_last_error() == 5
+        try:
+            code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
+def _owner_alive(value) -> bool:
+    """租约持有者是否还活着。
+
+    * 能解析出同机 pid（新租约读 `pid`/`host` 字段，旧租约从 `owner` 的
+      `<pid>-<hex>` 前缀兜底解析）且确认进程已退出 → False（死主，可回收）；
+    * 不同机器（hostname 不同）、或解析不出 pid → True（保守视为活着，
+      只靠 `expires` TTL 兜底，绝不抢别的机器正在执行的租约）。
+    """
+    data = holder_of(value)
+    if not data:
+        return True
+    host = str(data.get("host") or "").strip()
+    if host and host != socket.gethostname():
+        return True
+    pid = data.get("pid")
+    if pid is None:
+        owner = str(data.get("owner") or "")
+        try:
+            pid = int(owner.split("-", 1)[0].split(":", 1)[0].split("@", 1)[0])
+        except (TypeError, ValueError):
+            return True
+    try:
+        pid_int = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid_int <= 0:
+        return True
+    try:
+        return _pid_alive(pid_int)
+    except Exception:  # noqa: BLE001 - 探活本身出错一律保守放行
+        return True
 
 
 class Claim:
@@ -157,9 +235,13 @@ def try_claim(schedule_id, *, source: str = "scheduler", session_factory=None,
             row = db.get(SystemSetting, key)
         db.refresh(row)
         previous = row.value
-        if expires_of(previous) > moment:
+        if expires_of(previous) > moment and _owner_alive(previous):
             return None
+        if expires_of(previous) > moment:
+            _logger.warning("回收死主持有的定时任务租约 key=%s holder=%s",
+                            key, holder_of(previous).get("owner", ""))
         value = json.dumps({"owner": "%s:%s" % (PROCESS_TAG, uuid.uuid4().hex[:8]),
+                            "pid": os.getpid(), "host": socket.gethostname(),
                             "source": str(source)[:20], "at": moment,
                             "expires": moment + ttl_seconds()}, ensure_ascii=False)
         changed = (db.query(SystemSetting)
@@ -182,6 +264,6 @@ def current_holder(schedule_id, *, session_factory=None) -> dict:
             value = row.value if row is not None else ""
     except Exception:  # noqa: BLE001
         return {}
-    if expires_of(value) <= time.time():
+    if expires_of(value) <= time.time() or not _owner_alive(value):
         return {}
     return holder_of(value)
